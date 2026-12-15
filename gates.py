@@ -1,5 +1,5 @@
 # Copyright 2026 Chen Siyu (ple-eng-verifier v3)
-# Co-designed by Anni & Lucky from offline Wave A forensic verification.
+# Co-engineered by Anni & Lucky with strict 3-state verification gates.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,9 +15,9 @@
 
 """Verification gates, candidate fingerprinting, verdict parsing, and budgets.
 
-This module is strictly task-agnostic: no task IDs, hardcoded dev paths,
-reference files, or scorer inputs. All checks operate solely on the current
-task's deliverables, receipts, and runtime budgets.
+Strictly task-agnostic: no task IDs, hardcoded dev paths, reference files,
+or scorer inputs. All checks operate solely on the current task's deliverables,
+independent contract, host checks, receipts, and runtime budgets.
 """
 
 from __future__ import annotations
@@ -85,18 +85,23 @@ GATE_LINE_RE = re.compile(
     r"(?:\s*[|:\-–—]\s*(.*))?$",
     re.I,
 )
+# Strict top-level verdict line: rejects "VERDICT: PASS with exceptions" etc.
 VERDICT_LINE_RE = re.compile(
     r"^\s*(?:\*\*|__)?VERDICT\s*[:\-]\s*(PASS|FAIL|UNKNOWN)(?:\*\*|__)?\s*$",
     re.I,
 )
+VERDICT_HEADER_PREFIX_RE = re.compile(
+    r"^\s*(?:\*\*|__)?VERDICT\s*[:\-]",
+    re.I,
+)
 MUTATING_MCP_RE = re.compile(
-    r"(?:^|[_\-\s])("
-    r"send|create|update|delete|remove|drop|post|put|patch|write|edit|modify"
-    r"|close|reopen|approve|reject|submit|reply|forward|assign|unassign|move"
-    r"|copy|rename|upload|publish|merge|trigger|execute|run|start|stop|cancel"
+    r"(?:^|[_\-\s(])("
+    r"send|create|update|delete|remove|drop|post|put|patch|write|edit|modif(?:y|ie)"
+    r"|close|reopen|approve|reject|submit|repl(?:y|ie)|forward|assign|unassign|move"
+    r"|cop(?:y|ie)|rename|upload|publish|merge|trigger|execute|run|start|stop|cancel"
     r"|archive|unarchive|mark|set|add|insert|append|replace|clear|reset|save"
     r"|commit|push|comment|note|log_time|complete|resolve|transition"
-    r")(?:$|[_\-\s])",
+    r")(?:s|es|ed|ing)?(?=$|[_\-\s.,;:)/])",
     re.I,
 )
 READONLY_MCP_RE = re.compile(
@@ -104,6 +109,11 @@ READONLY_MCP_RE = re.compile(
     r"get|list|read|search|find|query|fetch|show|describe|inspect|view|check"
     r"|count|status|info|details|summary|schema|browse|lookup|export_read|ls"
     r")(?:$|[_\-\s])",
+    re.I,
+)
+NEGATED_MUTATION_RE = re.compile(
+    r"\b(?:does\s+not|never|will\s+not|cannot|without|read[\s\-]only[^.]{0,20})"
+    r"\s+(?:modify|write|update|delete|change|create|send|mutate|edit|alter)\b",
     re.I,
 )
 
@@ -243,6 +253,7 @@ class Candidate:
   package: bytes
   final_message: str
   file_hashes: tuple[tuple[str, str], ...] = ()
+  from_manifest_mode: bool = False
 
   @classmethod
   def from_manifest(
@@ -256,14 +267,25 @@ class Candidate:
         else sorted(file_hashes)
     )
     normalized = tuple((str(p), str(h)) for p, h in items)
-    manifest_bytes = json.dumps(
-        normalized, separators=(",", ":"), ensure_ascii=True
-    ).encode("utf-8")
+    manifest_bytes = (
+        json.dumps(
+            normalized, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        if normalized
+        else b""
+    )
     return cls(
         package=manifest_bytes,
         final_message=final_message or "",
         file_hashes=normalized,
+        from_manifest_mode=True,
     )
+
+  @property
+  def has_artifacts(self) -> bool:
+    if self.from_manifest_mode:
+      return bool(self.file_hashes)
+    return bool(self.package)
 
   def fingerprint(self) -> str:
     digest = hashlib.sha256()
@@ -312,12 +334,15 @@ def parse_verifier_report(
     text: str,
     *,
     required_gates: frozenset[str] = REQUIRED_GATES,
-    allow_na_gates: frozenset[str] = frozenset({"GATE5_MCP_STATE"}),
+    allow_na_gates: frozenset[str] = frozenset(),
 ) -> tuple[Verdict, dict[str, Check]]:
   """Strict 3-state parser for the independent Verifier output.
 
-  Never returns PASS on empty text, truncated text, contradictory PASS+FAIL,
-  or missing evidence references for any required gate.
+  - Never fabricates FAIL evidence when the model gave no concrete gate failure.
+  - Never false-PASSes on empty, truncated, hedged VERDICT lines, or missing
+    evidence references.
+  - `allow_na_gates` is determined by the host (e.g. GATE5_MCP_STATE only when
+    the task exposes zero MCP servers), never unilaterally by the model.
   """
   cleaned = (text or "").strip()
   if not cleaned:
@@ -325,6 +350,7 @@ def parse_verifier_report(
 
   checks: dict[str, Check] = {}
   top_verdict: Verdict | None = None
+  malformed_verdict_line = False
   contradictory = False
 
   for raw_line in cleaned.splitlines():
@@ -332,8 +358,12 @@ def parse_verifier_report(
     if not line:
       continue
 
-    vm = VERDICT_LINE_RE.match(line)
-    if vm:
+    if VERDICT_HEADER_PREFIX_RE.match(line):
+      vm = VERDICT_LINE_RE.match(line)
+      if not vm:
+        # e.g. "VERDICT: PASS with exceptions" or "VERDICT: PASS / FAIL"
+        malformed_verdict_line = True
+        continue
       parsed = Verdict(vm.group(1).upper())
       if top_verdict is not None and top_verdict is not parsed:
         contradictory = True
@@ -359,46 +389,30 @@ def parse_verifier_report(
         contradictory = True
       checks[gate_key] = Check(status, ref)
 
-  if contradictory:
+  if contradictory or malformed_verdict_line:
     return Verdict.UNKNOWN, checks
 
-  # Explicit top-level FAIL always wins if defects or evidence exist.
-  if top_verdict is Verdict.FAIL:
-    # Ensure at least one FAIL check carries an actionable reference so
-    # evaluate() treats this as a genuine FAIL rather than UNKNOWN.
-    if not any(
-        c.verdict is Verdict.FAIL and c.reference.strip()
-        for k, c in checks.items()
-        if k in required_gates
-    ):
-      fallback_gate = sorted(required_gates)[0]
-      checks[fallback_gate] = Check(
-          Verdict.FAIL, "verifier_report:top_level_fail"
-      )
-    return Verdict.FAIL, checks
-
-  # Any required gate explicitly reporting FAIL with evidence forces FAIL.
-  if any(
+  has_evidenced_fail = any(
       c.verdict is Verdict.FAIL and c.reference.strip()
       for k, c in checks.items()
       if k in required_gates
-  ):
+  )
+
+  # Genuine FAIL requires at least one evidenced failing required gate.
+  # A bare "VERDICT: FAIL" with no evidenced gate remains UNKNOWN so we never
+  # launch unguided repairs on empty or hallucinated failures.
+  if has_evidenced_fail:
+    if top_verdict is Verdict.PASS:
+      return Verdict.UNKNOWN, checks
     return Verdict.FAIL, checks
+
+  if top_verdict is Verdict.FAIL:
+    return Verdict.UNKNOWN, checks
 
   if top_verdict is not Verdict.PASS:
     return Verdict.UNKNOWN, checks
 
-  # Reject hedged PASS lines such as "VERDICT: PASS with exceptions" or
-  # "PASS ... FAIL" anywhere in the verdict header.
-  if re.search(
-      r"\b(?:with\s+exceptions?|caveats?|conditional|partial\s+pass)\b",
-      cleaned[:300],
-      re.I,
-  ):
-    return Verdict.UNKNOWN, checks
-
-  # Strict evidence completeness: every required gate must explicitly PASS
-  # with a non-empty evidence locator.
+  # Every required gate must explicitly PASS with a non-empty evidence locator.
   for key in required_gates:
     chk = checks.get(key)
     if chk is None or chk.verdict is not Verdict.PASS or not chk.reference.strip():
@@ -412,10 +426,12 @@ def evaluate(
     contract: str,
     required: frozenset[str],
     receipt: Receipt,
+    *,
+    allow_empty_artifacts: bool = False,
 ) -> Verdict:
   """Evaluates whether `receipt` certifies `candidate` under `contract`."""
   if (
-      not candidate.package
+      (not allow_empty_artifacts and not candidate.has_artifacts)
       or not candidate.final_message.strip()
       or not contract
       or not required
@@ -429,8 +445,6 @@ def evaluate(
       for key, c in evidence.items()
       if key in required
   ):
-    return Verdict.FAIL
-  if receipt.top_verdict is Verdict.FAIL:
     return Verdict.FAIL
   if receipt.top_verdict is not Verdict.PASS:
     return Verdict.UNKNOWN
@@ -451,7 +465,7 @@ def audit_status(
     required: set[str] | frozenset[str],
     observations: Mapping[str, tuple[str, str]],
 ) -> str:
-  """Compatibility helper matching Lucky's gate_core.audit_status contract."""
+  """Compatibility helper matching gate_core.audit_status contract."""
   if not payload or hashlib.sha256(payload).hexdigest() != reviewed_sha:
     return "UNKNOWN"
   if not required or not isinstance(verdict, str):
@@ -474,7 +488,7 @@ def audit_status(
 def admit(
     remaining: int, input_bound: int, output_cap: int, reserve: int
 ) -> bool:
-  """Conservative token admission check (Lucky's gate_core.admit)."""
+  """Conservative token admission check."""
   return (
       all(
           type(x) is int and x >= 0
@@ -487,7 +501,7 @@ def admit(
 
 
 class TokenBudget:
-  """Shared cross-role token budget with central debit and role reserves."""
+  """Shared cross-role token budget with central reserve/settle admission."""
 
   def __init__(self, total_limit: int, verifier_reserve_pct: float = 0.20):
     self.total_limit = max(0, int(total_limit))
@@ -495,6 +509,8 @@ class TokenBudget:
     self.used_prompt = 0
     self.used_completion = 0
     self.used_cached = 0
+    self.inflight_reserved = 0
+    self.remaining_audits = 2
     self.by_role: dict[str, int] = {}
 
   @property
@@ -510,27 +526,78 @@ class TokenBudget:
   def remaining(self) -> int:
     if not self.enabled:
       return 10**12
-    return max(0, self.total_limit - self.used_total)
+    return max(0, self.total_limit - self.used_total - self.inflight_reserved)
 
   def reserve_for_role(self, role: str) -> int:
+    """Dynamic verifier reserve that shrinks once audits have completed."""
     if not self.enabled:
       return 0
     if role == "worker":
-      return int(self.total_limit * self.verifier_reserve_pct)
+      if self.remaining_audits <= 0:
+        return 0
+      base = int(self.total_limit * self.verifier_reserve_pct)
+      # Each remaining audit reserves half the total verifier slice (capped at base).
+      per_audit = max(1, base // 2)
+      return min(base, per_audit * self.remaining_audits)
     return 0
 
   def can_admit(
-      self, role: str, input_bound: int, output_cap: int, extra_reserve: int = 0
+      self,
+      role: str,
+      input_bound: int,
+      output_cap: int,
+      *,
+      extra_reserve: int = 0,
+      bypass_role_reserve: bool = False,
   ) -> bool:
     if not self.enabled:
       return True
-    reserve = self.reserve_for_role(role) + max(0, int(extra_reserve))
+    role_res = 0 if bypass_role_reserve else self.reserve_for_role(role)
+    reserve = role_res + max(0, int(extra_reserve))
     return admit(
         self.remaining,
         max(1, int(input_bound)),
         max(1, int(output_cap)),
         reserve,
     )
+
+  def max_admissible_output(
+      self,
+      role: str,
+      input_bound: int,
+      requested_output: int,
+      *,
+      min_output: int = 1024,
+      extra_reserve: int = 0,
+      bypass_role_reserve: bool = False,
+  ) -> int | None:
+    """Returns the admitted output cap (`<= requested_output`), or None if denied."""
+    if not self.enabled:
+      return max(min_output, int(requested_output))
+    role_res = 0 if bypass_role_reserve else self.reserve_for_role(role)
+    reserve = role_res + max(0, int(extra_reserve))
+    available = self.remaining - max(1, int(input_bound)) - reserve
+    if available < min_output:
+      return None
+    return min(int(requested_output), available)
+
+  def hold(self, tokens: int) -> int:
+    if not self.enabled:
+      return 0
+    held = max(0, int(tokens))
+    self.inflight_reserved += held
+    return held
+
+  def settle(
+      self,
+      role: str,
+      held: int,
+      prompt_tokens: int,
+      completion_tokens: int,
+      cached_tokens: int = 0,
+  ) -> None:
+    self.inflight_reserved = max(0, self.inflight_reserved - max(0, int(held)))
+    self.debit(role, prompt_tokens, completion_tokens, cached_tokens)
 
   def debit(
       self,
@@ -552,24 +619,26 @@ class TokenBudget:
     return (
         f"used={self.used_total:,}/{self.total_limit:,}"
         f" (prompt={self.used_prompt:,}, completion={self.used_completion:,},"
-        f" cached={self.used_cached:,}; {roles or 'none'})"
+        f" cached={self.used_cached:,}, rem_audits={self.remaining_audits};"
+        f" {roles or 'none'})"
     )
 
 
 def is_mcp_tool_readonly(name: str, description: str = "") -> bool:
-  """Conservative read-only classifier for task MCP tools.
+  """Fail-closed read-only classifier for task MCP tools.
 
-  Returns True ONLY when the tool name does NOT match mutating verbs AND either
-  the tool name matches a known read-only verb or the combined name/description
-  has zero mutating markers. Unknown tools default to False (fail-closed).
+  Requires an explicit read-only verb in `name` AND zero un-negated mutating
+  verbs in both `name` and `description`.
   """
-  if MUTATING_MCP_RE.search(name):
+  if not name or MUTATING_MCP_RE.search(name):
     return False
-  if READONLY_MCP_RE.search(name):
-    return True
-  if description and MUTATING_MCP_RE.search(description):
+  if not READONLY_MCP_RE.search(name):
     return False
-  return False
+  if description:
+    scrubbed = NEGATED_MUTATION_RE.sub("", description)
+    if MUTATING_MCP_RE.search(scrubbed):
+      return False
+  return True
 
 
 async def audit_with_repairs(
@@ -583,15 +652,9 @@ async def audit_with_repairs(
     max_repairs: int,
     review_reserve: float,
     publish_reserve: float,
+    allow_empty_artifacts: bool = False,
 ) -> Result:
-  """Runs bounded independent audit + repair rounds with mandatory re-read.
-
-  - Every repair round MUST leave at least `review_reserve` seconds for a
-    subsequent independent verification of the repaired bytes.
-  - Never promotes an unverified repair to certified PASS.
-  - Returns `last_reviewed or initial` with `Verdict.UNKNOWN` if verification
-    could not complete before the deadline.
-  """
+  """Runs bounded independent audit + repair rounds with mandatory re-read."""
   if max_repairs < 0 or review_reserve <= 0 or publish_reserve < 0:
     raise ValueError("invalid stage limits")
   loop = asyncio.get_running_loop()
@@ -608,7 +671,13 @@ async def audit_with_repairs(
     except TimeoutError:
       history.append(Verdict.UNKNOWN)
       break
-    status = evaluate(current, contract, required, receipt)
+    status = evaluate(
+        current,
+        contract,
+        required,
+        receipt,
+        allow_empty_artifacts=allow_empty_artifacts,
+    )
     history.append(status)
     if status is Verdict.PASS:
       return Result(current, status, tuple(history), current.fingerprint())

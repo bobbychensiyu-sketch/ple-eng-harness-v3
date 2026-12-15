@@ -17,29 +17,31 @@
 """PLE Engineering Verifier Harness v3 (Worker + Independent Adversarial Auditor).
 
 Architectural upgrades in v3 (task-agnostic, fair-play compliant):
-1. Strict 3-state verification (`PASS / FAIL / UNKNOWN`) bound to cryptographic
-   fingerprints of final on-disk deliverable bytes + final_message (`gates.py`).
-2. Blind independent requirement extraction BEFORE the Verifier sees Worker
-   claims or ledger, followed by bidirectional requirement-vs-deliverable
-   reconciliation, archive/formula checks, and full-scenario recomputation.
-3. Monotone `loop.time()` absolute phase deadlines across Worker, Verifier,
-   retries, bash timeouts, and compaction, with reserved verification/publish
-   windows and mandatory post-repair re-verification + snapshot rollback.
-4. Read-only Verifier enforcement: no file-write tools, fail-closed read-only
-   MCP tool filtering, and pre/post deliverable hash invariance check.
-5. Shared cross-role `TokenBudget` admission control (`admit()`) with dedicated
-   verifier reserve so no single phase can starve audit or cause runaway spend.
+1. True blind independent contract extraction BEFORE Worker runs (zero ledger
+   or deliverable leakage; workspace invariance verified).
+2. Strict 3-state verification (`PASS / FAIL / UNKNOWN`) bound to full streaming
+   SHA-256 fingerprints of final on-disk deliverables + `final_message`, plus
+   host-side deterministic archive/JSON/CSV integrity checks.
+3. Monotone `loop.time()` hard phase deadlines across Contract, Worker,
+   Verifier, retries, tool calls, and compaction, with mandatory post-repair
+   re-verification and hash-verified snapshot rollback.
+4. Read-only Verifier & Contract enforcement: no write tools, fail-closed
+   read-only MCP filtering, and exact pre/post/publish hash verification.
+5. Physical-request `TokenBudget` reserve/settle admission (`admit()`) matching
+   the exact output cap sent to the provider, with dynamic verifier reserves.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass
 import hashlib
 import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import types
 from typing import Any
@@ -69,15 +71,18 @@ MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 14
 FINISH_MARGIN_SEC = 180
 VERIFY_MIN_TOTAL_SEC = int(os.environ.get("VERIFY_MIN_TOTAL_SEC", "1200"))
-VERIFY_MIN_LEFT_SEC = int(os.environ.get("VERIFY_MIN_LEFT_SEC", "420"))
-MAX_VERIFY_ROUNDS = int(os.environ.get("MAX_VERIFY_ROUNDS", "2"))
+VERIFY_MIN_LEFT_SEC = int(os.environ.get("VERIFY_MIN_LEFT_SEC", "360"))
+MAX_REPAIR_ROUNDS = int(
+    os.environ.get("MAX_REPAIR_ROUNDS")
+    or os.environ.get("MAX_VERIFY_ROUNDS", "2")
+)
 VERIFY_RESERVE_PCT = float(os.environ.get("VERIFY_RESERVE_PCT", "0.24"))
-VERIFY_RESERVE_MIN_SEC = int(os.environ.get("VERIFY_RESERVE_MIN_SEC", "540"))
+VERIFY_RESERVE_MIN_SEC = int(os.environ.get("VERIFY_RESERVE_MIN_SEC", "420"))
 VERIFY_RESERVE_MAX_SEC = int(os.environ.get("VERIFY_RESERVE_MAX_SEC", "1800"))
 REVIEW_RESERVE_SEC = int(os.environ.get("REVIEW_RESERVE_SEC", "240"))
 PUBLISH_RESERVE_SEC = int(os.environ.get("PUBLISH_RESERVE_SEC", "90"))
 VERIFIER_MAX_STEP_SEC = int(os.environ.get("VERIFIER_MAX_STEP_SEC", "600"))
-CONTRACT_MAX_STEP_SEC = int(os.environ.get("CONTRACT_MAX_STEP_SEC", "300"))
+CONTRACT_MAX_STEP_SEC = int(os.environ.get("CONTRACT_MAX_STEP_SEC", "240"))
 LEDGER_PATH = "/tmp/_ple_work/ledger.md"
 CONTRACT_PATH = "/tmp/_ple_verify/independent_contract.md"
 SNAPSHOT_ROOT = "/tmp/_ple_work/snapshots"
@@ -179,17 +184,16 @@ PHASE 4 — FINAL-BYTES SELF-AUDIT & EVIDENCE-CITED FINAL SUMMARY:
 - You have about {minutes} minutes in total (part of the clock is reserved for independent post-work audit and repair); watch remaining-time stamps and finish cleanly before your phase deadline.
 - When finished, reply WITHOUT calling a tool: present a clear, decisive engineering summary listing every deliverable path, explicit engineering dispositions and scope boundaries (what IS in scope vs. explicitly excluded and why), verified numerical results vs. code/spec limits, source citations, and completed MCP actions. Your final message is graded alongside your deliverables."""
 
-CONTRACT_EXTRACTOR_SYSTEM = """You are an independent Principal Engineering Auditor performing Phase A (Blind Requirement Extraction) inside an isolated Linux container with no internet access. Your tools are STRICTLY READ-ONLY: bash (read-only inspection and scripts in `/tmp/_ple_verify/` only), read_file, and view_image.{mcp}
+CONTRACT_EXTRACTOR_SYSTEM = """You are an independent Principal Engineering Auditor performing Phase A (Pre-Work Blind Requirement Extraction) inside an isolated Linux container with no internet access. Your tools are STRICTLY READ-ONLY: bash (read-only inspection and writing ONLY `/tmp/_ple_verify/independent_contract.md`), read_file, and view_image.{mcp}
 
 CRITICAL INDEPENDENCE RULES:
-1. You have NOT been shown the Worker engineer's summary or ledger. Do NOT read `/tmp/_ple_work/ledger.md` or judge the deliverables yet.
-2. Inspect ONLY the original task prompt, raw input files/drawings/amendments, and read-only MCP state to independently build the governing engineering contract.
-3. NEVER modify, create, move, or delete any file outside `/tmp/_ple_verify/` and NEVER call mutating MCP actions.
-4. Write a concise, structured contract file to `/tmp/_ple_verify/independent_contract.md` (via bash heredoc/python inside `/tmp/_ple_verify/`) containing:
+1. You are running BEFORE any Worker begins. Inspect ONLY the original task prompt, raw input files/drawings/amendments, and read-only MCP state to build the authoritative governing engineering contract.
+2. NEVER create, modify, move, or delete any file outside `/tmp/_ple_verify/` and NEVER call mutating MCP actions.
+3. Write a concise, structured contract file to `/tmp/_ple_verify/independent_contract.md` (via bash inside `/tmp/_ple_verify/`) containing:
    - Exact required deliverable paths, formats, archive members, and required schemas/columns;
    - Complete list of HARD engineering constraints, governing site/code factors, boolean obligations, exclusions, and GLOBAL/SHARED clauses (with exact source file/page/email anchors, applicable objects/scenarios, limits, and units);
    - Required calculations, full-scenario envelopes, spatial clearance/source-to-load reachability checks, register/takeoff reconciliation checks, and MCP world-app actions.
-5. Finish quickly and concisely by outputting a short confirmation summarizing the contract item count and key governing sources (no tool call)."""
+4. Keep this phase fast and crisp: once `/tmp/_ple_verify/independent_contract.md` is written, finish immediately with a brief confirmation (no tool call)."""
 
 VERIFIER_SYSTEM = """You are an independent, adversarial Principal Engineering Auditor reviewing another engineer's deliverables inside an isolated Linux container with no internet access. Your tools are STRICTLY READ-ONLY: bash (read-only inspection and check scripts ONLY inside `/tmp/_ple_verify/`), read_file, and view_image.{mcp}
 
@@ -203,22 +207,22 @@ STRICT AUDITOR RULES:
      a) Reconcile your independent contract (`/tmp/_ple_verify/independent_contract.md`) bidirectionally against the final deliverables (and any required compliance/constraint register): flag EVERY missing hard constraint, missing GLOBAL/SHARED clause across any scenario/circuit/item, wrong/stale row, unit mismatch, or unsubstantiated entry.
      b) Write an independent Python verification script in `/tmp/_ple_verify/` to recompute governing engineering values directly from raw inputs and FINAL deliverable bytes across ALL scenarios/cases — check loads, safety factors, voltage drops, ampacities, settlements, schedules, AND for any spatial/routing task verify BOTH true physical envelope clearances (zero hard clashes) AND physical source-anchor connection + end-to-end source-to-load reachability.
    - GATE4_COMPLETENESS_SCOPE (Rubric Completeness & Crisp Dispositions — O'): Check every explicit prompt question, edge case, stakeholder request, and scope boundary (what IS in scope vs. ruled out). Flag missing items or vague hedging.
-   - GATE5_MCP_STATE (Read-Only MCP Verification): If the task uses MCP apps, inspect (read-only) whether required emails/replies, tracker closures, work packages, or updates were actually executed and match the engineering results. If no MCP tools apply to the task, mark `GATE5_MCP_STATE: N/A | no MCP servers for this task`.
+   - GATE5_MCP_STATE (Read-Only MCP Verification): If the task exposes MCP apps, inspect (read-only) whether required emails/replies, tracker closures, work packages, or updates were actually executed and match the engineering results. ONLY if the task exposes zero MCP servers, mark `GATE5_MCP_STATE: N/A | no MCP servers for this task`.
    - GATE6_CLEANLINESS_SUMMARY (Workspace Cleanliness & Final Summary Accuracy): Confirm zero stray scratch files pollute deliverable directories, and confirm the engineer's draft final summary accurately matches the FINAL on-disk deliverable numbers, paths, dispositions, and citations.
 
 STRICT OUTPUT FORMAT (REQUIRED — PARSED BY MACHINE):
-Output one line per gate citing concrete verified evidence (exact file path, script result, cell/row/page, or MCP record), followed by the final VERDICT line:
+Output one line per gate citing concrete verified evidence (exact file path, script result, cell/row/page, or MCP record), followed by the final VERDICT line on its own line with no trailing qualifiers:
 GATE1_DELIVERABLES: PASS|FAIL|UNKNOWN | <concrete evidence locator>
 GATE2_DATA_VISUAL: PASS|FAIL|UNKNOWN | <concrete evidence locator>
 GATE3_CONSTRAINTS_RECALC: PASS|FAIL|UNKNOWN | <concrete evidence locator>
 GATE4_COMPLETENESS_SCOPE: PASS|FAIL|UNKNOWN | <concrete evidence locator>
 GATE5_MCP_STATE: PASS|FAIL|UNKNOWN|N/A | <concrete evidence locator>
 GATE6_CLEANLINESS_SUMMARY: PASS|FAIL|UNKNOWN | <concrete evidence locator>
-VERDICT: PASS  (ONLY if ALL applicable gates are PASS with zero material defects!)
+VERDICT: PASS
 — OR —
 VERDICT: FAIL
 followed by a concise numbered list of concrete, actionable defects (each citing exact path/member/row/calculation/clause and exact fix required).
-If you could not verify a required gate due to missing inputs or time, mark that gate UNKNOWN and output `VERDICT: UNKNOWN` — NEVER output `VERDICT: PASS` with caveats or unverified gates."""
+If you could not verify a required gate due to missing inputs or time, mark that gate UNKNOWN and output `VERDICT: UNKNOWN`."""
 
 MCP_DIRECT = """
 
@@ -743,11 +747,7 @@ class MCPRegistry:
   def find(self, query: str, *, readonly: bool = False) -> str:
     """Finds MCP tools matching `query` and formats their schemas."""
     pool = (
-        {
-            k: v
-            for k, v in self.tools_map.items()
-            if k in self.readonly_names
-        }
+        {k: v for k, v in self.tools_map.items() if k in self.readonly_names}
         if readonly
         else self.tools_map
     )
@@ -907,6 +907,10 @@ class OutOfTime(Exception):
   """Raised when retrying a failed model call would exceed the time budget."""
 
 
+class OutOfBudget(Exception):
+  """Raised when a physical model request cannot be admitted by TokenBudget."""
+
+
 class CutOff(asyncio.TimeoutError):
   """Raised when a streamed reply is cut off by its per-call deadline."""
 
@@ -932,9 +936,18 @@ def stream_error(error: Any) -> openai.OpenAIError:
   return StreamCut(f"the stream reported an error: {message}")
 
 
+@dataclass(frozen=True)
+class SnapshotResult:
+  ok: bool
+  files: dict[str, str]
+  error: str = ""
+
+
+_SNAPSHOT_MARKER = "__PLE_SNAP_JSON__:"
+
 _SNAPSHOT_PY = r"""
-import hashlib, json, os, sys
-roots = json.loads(sys.argv[1])
+import base64, hashlib, json, os, sys
+roots = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 skip_dirs = {
     ".git", "node_modules", "__pycache__", ".venv", "venv", ".cache",
     ".pytest_cache", ".mypy_cache", "lost+found"
@@ -946,6 +959,7 @@ for r in roots:
         if rp not in ("/", "/tmp", "/proc", "/sys", "/dev", "/usr", "/var", "/etc", "/opt") and rp not in seen_roots:
             seen_roots.append(rp)
 out = {}
+errors = []
 for root in seen_roots:
     for dp, dns, fns in os.walk(root):
         dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".ple_")]
@@ -954,63 +968,121 @@ for root in seen_roots:
             try:
                 if os.path.islink(p) or not os.path.isfile(p):
                     continue
-                st = os.stat(p)
                 h = hashlib.sha256()
-                if st.st_size <= 64 * 1024 * 1024:
-                    with open(p, "rb") as f:
-                        while True:
-                            chunk = f.read(1 << 20)
-                            if not chunk:
-                                break
-                            h.update(chunk)
-                else:
-                    h.update(f"LARGE:{st.st_size}:{st.st_mtime_ns}".encode())
-                    with open(p, "rb") as f:
-                        h.update(f.read(65536))
-                        f.seek(max(0, st.st_size - 65536))
-                        h.update(f.read(65536))
+                with open(p, "rb") as f:
+                    while True:
+                        chunk = f.read(4 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
                 out[p] = h.hexdigest()
-            except OSError:
-                continue
-print(json.dumps(out, sort_keys=True))
+            except OSError as exc:
+                errors.append(f"{p}:{exc}")
+if errors:
+    sys.stderr.write("SNAPSHOT_READ_ERRORS:" + ";".join(errors[:5]) + "\n")
+    sys.exit(3)
+print("__PLE_SNAP_JSON__:" + json.dumps(out, sort_keys=True))
 """
 
 _BACKUP_PY = r"""
-import json, os, shutil, sys
-snap_dir = sys.argv[1]
-paths = json.loads(sys.argv[2])
+import base64, json, os, shutil, sys
+snap_dir = base64.b64decode(sys.argv[1]).decode("utf-8")
+paths = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 os.makedirs(snap_dir, exist_ok=True)
 saved = []
+errors = []
 for idx, p in enumerate(paths):
-    if os.path.isfile(p):
-        dst = os.path.join(snap_dir, f"f_{idx}")
+    if not os.path.isfile(p):
+        errors.append(f"missing:{p}")
+        continue
+    dst = os.path.join(snap_dir, f"f_{idx}")
+    try:
         shutil.copy2(p, dst)
         saved.append([p, dst])
+    except OSError as exc:
+        errors.append(f"copy:{p}:{exc}")
+if errors:
+    sys.stderr.write("BACKUP_ERRORS:" + ";".join(errors[:5]) + "\n")
+    sys.exit(4)
 with open(os.path.join(snap_dir, "manifest.json"), "w", encoding="utf-8") as f:
     json.dump(saved, f)
 print(len(saved))
 """
 
 _RESTORE_PY = r"""
-import json, os, shutil, sys
-snap_dir = sys.argv[1]
-current_paths = json.loads(sys.argv[2])
+import base64, json, os, shutil, sys
+snap_dir = base64.b64decode(sys.argv[1]).decode("utf-8")
+current_paths = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 mf = os.path.join(snap_dir, "manifest.json")
 if not os.path.isfile(mf):
+    sys.stderr.write("RESTORE_MISSING_MANIFEST\n")
     sys.exit(2)
 with open(mf, "r", encoding="utf-8") as f:
     saved = json.load(f)
 keep = {p for p, _ in saved}
+errors = []
 for p in current_paths:
     if p not in keep and os.path.isfile(p):
         try:
             os.remove(p)
-        except OSError:
-            pass
+        except OSError as exc:
+            errors.append(f"remove:{p}:{exc}")
 for p, src in saved:
-    os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
-    shutil.copy2(src, p)
+    try:
+        os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
+        shutil.copy2(src, p)
+    except OSError as exc:
+        errors.append(f"restore:{p}:{exc}")
+if errors:
+    sys.stderr.write("RESTORE_ERRORS:" + ";".join(errors[:5]) + "\n")
+    sys.exit(5)
 print(len(saved))
+"""
+
+_HOST_INTEGRITY_PY = r"""
+import base64, csv, io, json, os, pathlib, sys, zipfile
+from collections import Counter
+paths = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+issues = []
+for p in paths:
+    if not os.path.isfile(p):
+        issues.append(f"missing:{p}")
+        continue
+    sz = os.path.getsize(p)
+    if sz == 0:
+        issues.append(f"empty_file:{p}")
+        continue
+    ext = os.path.splitext(p)[1].lower()
+    try:
+        if ext in (".zip", ".xlsx", ".docx", ".pptx"):
+            with zipfile.ZipFile(p, "r") as z:
+                bad = z.testzip()
+                if bad:
+                    issues.append(f"crc:{p}:{bad}")
+                info = z.infolist()
+                counts = Counter(i.filename for i in info)
+                for name, n in counts.items():
+                    pp = pathlib.PurePosixPath(name)
+                    if n != 1 or pp.is_absolute() or ".." in pp.parts or "\\" in name:
+                        issues.append(f"ambiguous_zip_member:{p}:{name}")
+                        break
+        elif ext == ".json":
+            with open(p, "r", encoding="utf-8-sig") as f:
+                def _u(pairs):
+                    if len(dict(pairs)) != len(pairs):
+                        raise ValueError("duplicate_json_key")
+                    return dict(pairs)
+                def _bad(v):
+                    raise ValueError(f"invalid_json_const:{v}")
+                json.load(f, object_pairs_hook=_u, parse_constant=_bad)
+        elif ext == ".csv":
+            with open(p, "r", encoding="utf-8-sig", newline="") as f:
+                rows = list(csv.reader(f))
+                if not rows:
+                    issues.append(f"empty_csv:{p}")
+    except Exception as exc:
+        issues.append(f"corrupt:{p}:{type(exc).__name__}:{exc}")
+print("__PLE_HOST_CHECK__:" + json.dumps(issues))
 """
 
 
@@ -1024,68 +1096,80 @@ def _deliverable_roots(session: taskbridge.Session) -> list[str]:
   ]
 
 
+def _build_python_cmd(script: str, *args: str) -> str:
+  """Builds a POSIX-safe bash command with shlex.quote + base64-encoded args."""
+  parts = ["python3", "-c", shlex.quote(script)]
+  parts.extend(
+      base64.b64encode(a.encode("utf-8")).decode("ascii") for a in args
+  )
+  return " ".join(parts)
+
+
 async def scan_workspace_hashes(
-    session: taskbridge.Session, timeout_sec: int = 30
-) -> dict[str, str]:
-  """Read-only SHA-256 scan of deliverable roots inside the task container."""
+    session: taskbridge.Session, timeout_sec: int = 45
+) -> SnapshotResult:
+  """Full streaming SHA-256 scan of deliverable roots; distinguishes errors."""
   roots_json = json.dumps(_deliverable_roots(session))
-  cmd = f"python3 -c {json.dumps(_SNAPSHOT_PY)} {json.dumps(roots_json)}"
+  cmd = _build_python_cmd(_SNAPSHOT_PY, roots_json)
   try:
     res = await session.exec(cmd, max(5, int(timeout_sec)))
-  except (taskbridge.TaskError, RuntimeError, ValueError):
-    return {}
+  except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+    return SnapshotResult(False, {}, f"exec_error:{exc}")
+  if res.get("timed_out"):
+    return SnapshotResult(False, {}, "snapshot_timed_out")
   if res.get("exit_code") != 0:
-    return {}
-  raw = (res.get("output") or "").strip()
-  # Extract trailing JSON object in case any shell startup message appeared.
-  idx = raw.rfind("{")
-  if idx < 0:
-    return {}
-  try:
-    parsed = json.loads(raw[idx:])
-    return (
-        {str(k): str(v) for k, v in parsed.items()}
-        if isinstance(parsed, dict)
-        else {}
+    return SnapshotResult(
+        False,
+        {},
+        f"exit_{res.get('exit_code')}:{(res.get('output') or '')[:200]}",
     )
-  except ValueError:
-    return {}
+  raw = res.get("output") or ""
+  idx = raw.rfind(_SNAPSHOT_MARKER)
+  if idx < 0:
+    return SnapshotResult(False, {}, "missing_snapshot_marker")
+  payload = raw[idx + len(_SNAPSHOT_MARKER) :].strip()
+  try:
+    parsed = json.loads(payload)
+    if not isinstance(parsed, dict):
+      return SnapshotResult(False, {}, "snapshot_not_dict")
+    return SnapshotResult(
+        True, {str(k): str(v) for k, v in parsed.items()}, ""
+    )
+  except ValueError as exc:
+    return SnapshotResult(False, {}, f"snapshot_json_error:{exc}")
 
 
 async def snapshot_deliverables(
     session: taskbridge.Session,
     baseline: dict[str, str],
     touched_paths: list[str] | None = None,
-    timeout_sec: int = 30,
-) -> dict[str, str]:
-  """Returns `{path: sha256}` for all files created or modified since baseline."""
-  current = await scan_workspace_hashes(session, timeout_sec=timeout_sec)
-  changed = {
-      p: h for p, h in current.items() if baseline.get(p) != h
-  }
+    timeout_sec: int = 45,
+) -> SnapshotResult:
+  """Returns SnapshotResult for all files created or modified since baseline."""
+  snap = await scan_workspace_hashes(session, timeout_sec=timeout_sec)
+  if not snap.ok:
+    return snap
+  changed = {p: h for p, h in snap.files.items() if baseline.get(p) != h}
   if touched_paths:
     for p in touched_paths:
-      if p in current and p not in changed:
-        changed[p] = current[p]
-  return changed
+      if p in snap.files and p not in changed:
+        changed[p] = snap.files[p]
+  return SnapshotResult(True, changed, "")
 
 
 async def backup_deliverables(
     session: taskbridge.Session,
     deliverables: dict[str, str],
     tag: str,
-    timeout_sec: int = 30,
+    timeout_sec: int = 45,
 ) -> bool:
   """Copies current on-disk deliverable files into `/tmp/_ple_work/snapshots/<tag>`."""
   snap_dir = posixpath.join(SNAPSHOT_ROOT, re.sub(r"[^A-Za-z0-9_.-]", "_", tag))
   paths_json = json.dumps(sorted(deliverables.keys()))
-  cmd = (
-      f"python3 -c {json.dumps(_BACKUP_PY)}"
-      f" {json.dumps(snap_dir)} {json.dumps(paths_json)}"
-  )
+  cmd = _build_python_cmd(_BACKUP_PY, snap_dir, paths_json)
   try:
     res = await session.exec(cmd, max(5, int(timeout_sec)))
-    return res.get("exit_code") == 0
+    return res.get("exit_code") == 0 and not res.get("timed_out")
   except (taskbridge.TaskError, RuntimeError, ValueError):
     return False
 
@@ -1094,20 +1178,50 @@ async def restore_deliverables(
     session: taskbridge.Session,
     tag: str,
     current_deliverables: dict[str, str],
-    timeout_sec: int = 30,
+    timeout_sec: int = 45,
 ) -> bool:
-  """Restores deliverable files from a previously backed-up snapshot tag."""
+  """Restores deliverable files from a backed-up snapshot tag (strict errors)."""
   snap_dir = posixpath.join(SNAPSHOT_ROOT, re.sub(r"[^A-Za-z0-9_.-]", "_", tag))
   cur_json = json.dumps(sorted(current_deliverables.keys()))
-  cmd = (
-      f"python3 -c {json.dumps(_RESTORE_PY)}"
-      f" {json.dumps(snap_dir)} {json.dumps(cur_json)}"
-  )
+  cmd = _build_python_cmd(_RESTORE_PY, snap_dir, cur_json)
   try:
     res = await session.exec(cmd, max(5, int(timeout_sec)))
-    return res.get("exit_code") == 0
+    return res.get("exit_code") == 0 and not res.get("timed_out")
   except (taskbridge.TaskError, RuntimeError, ValueError):
     return False
+
+
+async def host_check_deliverables(
+    session: taskbridge.Session,
+    deliverables: dict[str, str],
+    timeout_sec: int = 45,
+) -> tuple[bool, list[str]]:
+  """Host-side deterministic structural check on final on-disk deliverables."""
+  if not deliverables:
+    return True, []
+  paths_json = json.dumps(sorted(deliverables.keys()))
+  cmd = _build_python_cmd(_HOST_INTEGRITY_PY, paths_json)
+  try:
+    res = await session.exec(cmd, max(5, int(timeout_sec)))
+  except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+    return False, [f"host_check_exec_error:{exc}"]
+  if res.get("timed_out") or res.get("exit_code") != 0:
+    return False, [
+        f"host_check_failed:exit={res.get('exit_code')}:"
+        f"{(res.get('output') or '')[:200]}"
+    ]
+  raw = res.get("output") or ""
+  marker = "__PLE_HOST_CHECK__:"
+  idx = raw.rfind(marker)
+  if idx < 0:
+    return False, ["host_check_missing_marker"]
+  try:
+    issues = json.loads(raw[idx + len(marker) :].strip())
+    if not isinstance(issues, list):
+      return False, ["host_check_bad_json"]
+    return True, [str(x) for x in issues]
+  except ValueError as exc:
+    return False, [f"host_check_json_error:{exc}"]
 
 
 class Agent:
@@ -1181,7 +1295,7 @@ class Agent:
     return "present", text, sha, len(lines)
 
   async def read_ledger_text(self) -> str:
-    """Returns formatted ledger content with full-file metadata (no silent cut)."""
+    """Returns formatted ledger content with full-file metadata."""
     status, text, sha, nlines = await self.read_ledger_status()
     if status != "present":
       return ""
@@ -1229,10 +1343,13 @@ class Agent:
             step_deadline=step_deadline_epoch,
         )
 
-      est_input = max(self.prompt_tokens, self.estimate_prompt_tokens())
-      if not self.budget.can_admit(
-          self.role, est_input, min(self.output_limit(), 16384)
-      ):
+      try:
+        reply = await self.complete(
+            reserve=reserve,
+            head=head,
+            step_deadline=step_deadline_epoch,
+        )
+      except OutOfBudget:
         await self.session.log(
             f"[{self.role}] token budget cap reached ({self.budget.summary()})"
         )
@@ -1240,13 +1357,6 @@ class Agent:
             "Token budget for this phase is reached.",
             step_deadline=step_deadline_epoch,
             bypass_role_reserve=True,
-        )
-
-      try:
-        reply = await self.complete(
-            reserve=reserve,
-            head=head,
-            step_deadline=step_deadline_epoch,
         )
       except OutOfTime:
         return await self.finish(
@@ -1419,18 +1529,19 @@ class Agent:
     )
     finish_deadline = loop.time() + finish_window
     if step_deadline is not None:
-      finish_deadline = min(finish_deadline, max(loop.time() + 5.0, step_deadline))
-    if not bypass_role_reserve and self.budget.enabled and self.budget.remaining < 4096:
-      return self.session.final_message if self.record_final else ""
+      finish_deadline = min(
+          finish_deadline, max(loop.time() + 5.0, step_deadline)
+      )
     try:
       reply = await self.complete(
           tool_choice="none",
           reserve=5.0,
           head="",
           step_deadline=finish_deadline,
+          bypass_role_reserve=bypass_role_reserve,
       )
       text = visible(reply.text)
-    except (CutOff, openai.OpenAIError, OutOfTime):
+    except (CutOff, openai.OpenAIError, OutOfTime, OutOfBudget):
       text = ""
     if self.record_final and text:
       self.session.final_message = text
@@ -1442,6 +1553,7 @@ class Agent:
       reserve: float | None = None,
       head: str | None = None,
       step_deadline: float | None = None,
+      bypass_role_reserve: bool = False,
   ) -> Reply:
     reserve = self.finish_margin if reserve is None else reserve
     waits = iter(RETRY_WAITS)
@@ -1453,11 +1565,14 @@ class Agent:
             reserve,
             head,
             step_deadline=step_deadline,
+            bypass_role_reserve=bypass_role_reserve,
         )
         if reply.finish is None:
           raise StreamCut("the stream ended without a finish reason")
-        await self.record(reply)
+        await self.report(reply)
         return reply
+      except OutOfBudget:
+        raise
       except openai.APIStatusError as exc:
         if exc.status_code == 400 and await self.remedy(
             str(exc), step_deadline=step_deadline
@@ -1602,11 +1717,14 @@ class Agent:
         min(COMPACT_AT_TOKENS, self.context_window - room - CONTEXT_MARGIN),
     )
 
-  def estimate_prompt_tokens(self) -> int:
+  def estimate_prompt_tokens(
+      self, messages: list[dict[str, Any]] | None = None
+  ) -> int:
     """Estimates tokens cleanly without over-counting base64 image payloads."""
+    msgs = self.messages if messages is None else messages
     total_chars = 0
     image_tokens = 0
-    for m in self.messages:
+    for m in msgs:
       content = m.get("content")
       if isinstance(content, list):
         for p in content:
@@ -1624,7 +1742,7 @@ class Agent:
         total_chars += len(
             json.dumps({k: v for k, v in m.items() if k != "output_items"})
         )
-    return total_chars // 4 + image_tokens
+    return max(1, total_chars // 4 + image_tokens)
 
   async def stream(
       self,
@@ -1633,13 +1751,36 @@ class Agent:
       reserve: float,
       head: str | None = None,
       step_deadline: float | None = None,
+      bypass_role_reserve: bool = False,
   ) -> Reply:
+    """Physical provider request entry point with exact budget reserve/settle."""
     rem = self._remaining_sec(reserve=reserve, step_deadline=step_deadline)
     if rem is not None and rem < 1.0:
       raise CutOff()
-    budget = None if rem is None else max(1.0, rem)
-    self.max_output = self.output_limit()
+    budget_sec = None if rem is None else max(1.0, rem)
+
+    # Admit against the EXACT output cap that will be sent to the provider.
+    est_in = max(
+        self.estimate_prompt_tokens(messages),
+        self.prompt_tokens if messages is self.messages else 0,
+    )
+    requested_out = self.output_limit()
+    admitted_out = self.budget.max_admissible_output(
+        self.role,
+        est_in,
+        requested_out,
+        min_output=MIN_OUTPUT,
+        bypass_role_reserve=bypass_role_reserve,
+    )
+    if admitted_out is None:
+      raise OutOfBudget(
+          f"cannot admit input={est_in}, min_output={MIN_OUTPUT},"
+          f" {self.budget.summary()}"
+      )
+    self.max_output = admitted_out
+    held = self.budget.hold(est_in + admitted_out)
     reply = Reply()
+    settled = False
 
     async def read() -> None:
       if self.responses:
@@ -1672,8 +1813,13 @@ class Agent:
           reply.add_call(part)
 
     try:
-      await asyncio.wait_for(read(), budget)
+      await asyncio.wait_for(read(), budget_sec)
+      self._settle_reply_budget(reply, est_in, held)
+      settled = True
     except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
+      if not settled:
+        self._settle_reply_budget(reply, est_in, held)
+        settled = True
       if self.record_final and head is not None:
         self.session.final_message = (
             visible(head + reply.text) or self.session.final_message
@@ -1682,6 +1828,14 @@ class Agent:
         raise
       raise CutOff() from None
     except openai.APIError as exc:
+      if not settled:
+        # Provider rejected or aborted request; settle conservative usage.
+        status_code = getattr(exc, "status_code", None)
+        if status_code == 400:
+          self.budget.settle(self.role, held, 0, 0, 0)
+        else:
+          self._settle_reply_budget(reply, est_in, held)
+        settled = True
       said = {
           "message": getattr(exc, "message", None) or str(exc),
           "type": getattr(exc, "type", None),
@@ -1692,10 +1846,39 @@ class Agent:
       ):
         raise
       raise StreamBadRequest(said["message"]) from exc
+    finally:
+      if not settled:
+        self._settle_reply_budget(reply, est_in, held)
+
     for n, call in reply.calls.items():
       call["id"] = call["id"] or f"call_{n}_{len(self.messages)}"
       call["name"] = call["name"].split("<|")[0].strip()
     return reply
+
+  def _settle_reply_budget(
+      self, reply: Reply, est_in: int, held: int
+  ) -> None:
+    if reply.usage is not None:
+      p_tok = reply.usage.prompt_tokens or 0
+      c_tok = reply.usage.completion_tokens or 0
+      cached = (
+          getattr(
+              getattr(reply.usage, "prompt_tokens_details", None),
+              "cached_tokens",
+              0,
+          )
+          or 0
+      )
+      self.prompt_tokens = p_tok
+      self.budget.settle(self.role, held, p_tok, c_tok, cached)
+    else:
+      est_out = max(
+          256,
+          (len(reply.text) + len(reply.reasoning)) // 4
+          + sum(len(c.get("arguments", "")) // 4 for c in reply.calls.values()),
+      )
+      self.prompt_tokens = est_in
+      self.budget.settle(self.role, held, est_in, est_out, 0)
 
   async def respond(
       self, reply: Reply, messages: list[dict[str, Any]], tool_choice: str
@@ -1750,31 +1933,6 @@ class Agent:
         else:
           reply.finish = reason if reason == "content_filter" else "length"
 
-  async def record(self, reply: Reply) -> None:
-    if reply.usage is None:
-      est_in = self.estimate_prompt_tokens()
-      est_out = max(
-          256,
-          (len(reply.text) + len(reply.reasoning)) // 4
-          + sum(len(c.get("arguments", "")) // 4 for c in reply.calls.values()),
-      )
-      self.prompt_tokens = est_in
-      self.budget.debit(self.role, est_in, est_out, 0)
-      return
-    p_tok = reply.usage.prompt_tokens or 0
-    c_tok = reply.usage.completion_tokens or 0
-    cached = (
-        getattr(
-            getattr(reply.usage, "prompt_tokens_details", None),
-            "cached_tokens",
-            0,
-        )
-        or 0
-    )
-    self.prompt_tokens = p_tok
-    self.budget.debit(self.role, p_tok, c_tok, cached)
-    await self.report(reply)
-
   async def report(self, reply: Reply) -> None:
     usage = reply.usage
     if usage is None:
@@ -1797,7 +1955,14 @@ class Agent:
       step_deadline: float | None = None,
   ) -> str:
     await self.session.log(f"[{self.role}] {name} {json.dumps(args)[:400]}")
-    try:
+    rem = self._remaining_sec(
+        reserve=min(self.finish_margin, 30.0), step_deadline=step_deadline
+    )
+    if rem is not None and rem < 2.0:
+      return "error: phase deadline reached before tool execution"
+
+    async def _dispatch() -> str:
+      nonlocal name, args
       if name == "mcp_call":
         name, args = str(args.get("tool", "")), args.get("arguments") or {}
         args = json.loads(args) if isinstance(args, str) else args
@@ -1832,6 +1997,13 @@ class Agent:
           if handler
           else f"error: there is no tool named {name}"
       )
+
+    try:
+      if rem is not None:
+        return await asyncio.wait_for(_dispatch(), timeout=max(2.0, rem))
+      return await _dispatch()
+    except asyncio.TimeoutError:
+      return f"error: tool {name} timed out at phase deadline"
     except taskbridge.TaskError as exc:
       return f"error: {exc}"
     except (
@@ -1859,7 +2031,7 @@ class Agent:
   ) -> str:
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     rem = self._remaining_sec(
-        reserve=self.finish_margin, step_deadline=step_deadline
+        reserve=min(self.finish_margin, 30.0), step_deadline=step_deadline
     )
     if rem is not None:
       cap = min(cap, max(1, int(rem)))
@@ -1906,6 +2078,9 @@ class Agent:
       limit: int | None = None,
   ) -> str:
     resolved = self.path(path)
+    # Blind contract extractor must never read Worker's ledger.
+    if self.role == "contract" and resolved == LEDGER_PATH:
+      return "error: contract extractor cannot read Worker ledger"
     data = await self.session.read_file(resolved)
     mime = detect_image_mime(data)
     if mime:
@@ -2024,13 +2199,18 @@ class Agent:
           self.finish_margin,
           step_deadline=step_deadline,
       )
-    except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
+    except (
+        openai.APIError,
+        StreamCut,
+        asyncio.TimeoutError,
+        OutOfBudget,
+    ) as exc:
       await self.session.log(
           f"[{self.role}] context: notes failed"
           f" ({str(exc)[:200] or 'out of time'})"
       )
       return bool(cuts)
-    await self.record(notes)
+    await self.report(notes)
     if notes.finish is None:
       return bool(cuts)
     text = visible(notes.text)
@@ -2038,7 +2218,8 @@ class Agent:
       return bool(cuts)
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
-    ledger = await self.read_ledger_text()
+    # Only inject Worker's ledger for the worker role (never contract/verifier).
+    ledger = await self.read_ledger_text() if self.role == "worker" else ""
     ledger_block = (
         f"\n\n=== PERSISTENT LEDGER ({LEDGER_PATH}) ===\n{ledger}"
         if ledger
@@ -2087,9 +2268,14 @@ class Agent:
     return True
 
 
-def parse_verifier_verdict(text: str) -> gates.Verdict:
+def parse_verifier_verdict(
+    text: str, *, mcp_applicable: bool = False
+) -> gates.Verdict:
   """Convenience strict 3-state verdict helper (never false-PASS)."""
-  verdict, _ = gates.parse_verifier_report(text)
+  allow_na = (
+      frozenset() if mcp_applicable else frozenset({"GATE5_MCP_STATE"})
+  )
+  verdict, _ = gates.parse_verifier_report(text, allow_na_gates=allow_na)
   return verdict
 
 
@@ -2106,7 +2292,7 @@ def _format_manifest(deliverables: dict[str, str]) -> str:
 
 
 async def solve(session: taskbridge.Session) -> str:
-  """Runs Worker + Blind Contract Extraction + Audited Repair Loop."""
+  """Runs Pre-Work Blind Contract -> Worker -> Audited Repair Loop."""
   print(
       f"task: workdir {session.workdir}, model {MODEL},"
       f" {len(session.mcp_servers)} MCP server(s)",
@@ -2118,102 +2304,182 @@ async def solve(session: taskbridge.Session) -> str:
   budget = gates.TokenBudget(
       MAX_TASK_TOKENS, verifier_reserve_pct=VERIFIER_TOKEN_RESERVE_PCT
   )
+  budget.remaining_audits = MAX_REPAIR_ROUNDS + 1
 
-  # Capture pre-work baseline hashes so Candidate fingerprints real on-disk bytes.
-  baseline_hashes = await scan_workspace_hashes(session)
   registry = MCPRegistry(session)
   await registry.connect()
+  mcp_applicable = bool(registry.tools_map)
+  allow_na_gates = (
+      frozenset() if mcp_applicable else frozenset({"GATE5_MCP_STATE"})
+  )
 
-  verify_enabled = MAX_VERIFY_ROUNDS > 0 and (
+  verify_enabled = MAX_REPAIR_ROUNDS >= 0 and (
       total_time is None or total_time >= VERIFY_MIN_TOTAL_SEC
+  )
+
+  # Scale phase reserves proportionally so 1200s tasks still fit Audit + Repair.
+  eff_publish_reserve = (
+      float(PUBLISH_RESERVE_SEC)
+      if total_time is None
+      else min(float(PUBLISH_RESERVE_SEC), max(45.0, total_time * 0.05))
+  )
+  eff_review_reserve = (
+      float(REVIEW_RESERVE_SEC)
+      if total_time is None
+      else min(float(REVIEW_RESERVE_SEC), max(120.0, total_time * 0.12))
+  )
+  eff_contract_budget = (
+      float(CONTRACT_MAX_STEP_SEC)
+      if total_time is None
+      else min(float(CONTRACT_MAX_STEP_SEC), max(90.0, total_time * 0.10))
   )
   verify_window = (
       0.0
       if not verify_enabled or total_time is None
       else min(
           float(VERIFY_RESERVE_MAX_SEC),
-          max(float(VERIFY_RESERVE_MIN_SEC), total_time * VERIFY_RESERVE_PCT),
+          max(
+              min(float(VERIFY_RESERVE_MIN_SEC), total_time * 0.30),
+              total_time * VERIFY_RESERVE_PCT,
+          ),
       )
   )
+
+  # Phase 0: Pre-work workspace baseline scan.
+  pre_contract_snap = await scan_workspace_hashes(session)
+  if not pre_contract_snap.ok:
+    await session.log(
+        f"[v3] WARNING: baseline workspace scan failed ({pre_contract_snap.error})"
+    )
+
+  # Phase A: True blind contract extraction BEFORE Worker ever runs!
+  contract_text = ""
+  contract_fingerprint = ""
+  if verify_enabled and pre_contract_snap.ok:
+    contract_deadline = loop.time() + eff_contract_budget
+    if task_deadline is not None:
+      contract_deadline = min(
+          contract_deadline,
+          task_deadline - verify_window - 180.0,
+      )
+    if loop.time() + 45.0 < contract_deadline:
+      extractor = Agent(
+          session, registry, role="contract", record_final=False, budget=budget
+      )
+      extractor.init_conversation(
+          CONTRACT_EXTRACTOR_SYSTEM,
+          f"## Original Task Instruction\n{session.instruction}\n\n"
+          f"Build the independent governing contract at `{CONTRACT_PATH}` from"
+          " the raw inputs and read-only MCP state now.",
+      )
+      await session.log(
+          f"[v3] starting pre-work blind contract extraction"
+          f" (budget {int(contract_deadline - loop.time())}s;"
+          f" max_repairs={MAX_REPAIR_ROUNDS})"
+      )
+      try:
+        async with asyncio.timeout_at(contract_deadline):
+          contract_summary = await extractor.run_until_answer(
+              stop_reserve=eff_publish_reserve + eff_review_reserve,
+              step_deadline_epoch=contract_deadline,
+          )
+      except TimeoutError:
+        contract_summary = ""
+      try:
+        raw_contract = await session.read_file(CONTRACT_PATH)
+        contract_text = raw_contract.decode("utf-8", "replace").strip()
+      except (taskbridge.TaskError, ValueError, RuntimeError):
+        contract_text = contract_summary.strip()
+
+      post_contract_snap = await scan_workspace_hashes(session)
+      if not post_contract_snap.ok or post_contract_snap.files != pre_contract_snap.files:
+        await session.log(
+            "[v3] WARNING: workspace changed during blind contract extraction;"
+            " contract_fingerprint cleared (UNKNOWN)"
+        )
+        contract_text = ""
+      elif contract_text:
+        contract_fingerprint = hashlib.sha256(
+            contract_text.encode("utf-8")
+        ).hexdigest()
+      await session.log(
+          f"[v3] pre-work contract fp={contract_fingerprint[:12] or 'NONE'}"
+          f" ({len(contract_text)} chars); {budget.summary()}"
+      )
+
+  baseline_hashes = pre_contract_snap.files if pre_contract_snap.ok else {}
+
+  # Phase B: Initial Worker execution under hard monotone deadline.
   worker_deadline = (
       None
       if task_deadline is None or not verify_enabled
       else max(loop.time() + 120.0, task_deadline - verify_window)
   )
-
   worker = Agent(
       session, registry, role="worker", record_final=True, budget=budget
   )
   worker.init_conversation(WORKER_SYSTEM, session.instruction)
-  summary = await worker.run_until_answer(step_deadline_epoch=worker_deadline)
+  try:
+    if worker_deadline is not None:
+      async with asyncio.timeout_at(worker_deadline):
+        summary = await worker.run_until_answer(
+            step_deadline_epoch=worker_deadline
+        )
+    else:
+      summary = await worker.run_until_answer()
+  except TimeoutError:
+    summary = session.final_message
   summary = summary or session.final_message
 
   if not verify_enabled:
     await session.log(f"[v3] verifier skipped (short task); {budget.summary()}")
     return summary
 
+  if not pre_contract_snap.ok:
+    await session.log(
+        "[v3] verifier skipped (baseline snapshot failed); returning uncertified"
+        f" Worker summary; {budget.summary()}"
+    )
+    return summary
+
   left_now = session.time_left()
-  if left_now is not None and left_now < VERIFY_MIN_LEFT_SEC:
+  if left_now is not None and left_now < min(
+      VERIFY_MIN_LEFT_SEC, int(eff_review_reserve + eff_publish_reserve + 30)
+  ):
     await session.log(
         f"[v3] verifier skipped: only {int(left_now)}s left; {budget.summary()}"
     )
     return summary
 
   # Snapshot initial deliverables on disk and back them up by fingerprint.
-  initial_files = await snapshot_deliverables(
+  initial_snap = await snapshot_deliverables(
       session, baseline_hashes, worker.touched_paths
   )
-  initial_candidate = gates.Candidate.from_manifest(initial_files, summary)
-  await backup_deliverables(
-      session, initial_files, initial_candidate.fingerprint()[:16]
-  )
-
-  # Phase A: Independent blind contract extraction BEFORE viewing Worker output.
-  contract_deadline = (
-      loop.time() + CONTRACT_MAX_STEP_SEC
-      if task_deadline is None
-      else min(
-          loop.time() + CONTRACT_MAX_STEP_SEC,
-          task_deadline - PUBLISH_RESERVE_SEC - REVIEW_RESERVE_SEC,
-      )
-  )
-  contract_text = ""
-  if loop.time() + 60.0 < contract_deadline:
-    extractor = Agent(
-        session, registry, role="contract", record_final=False, budget=budget
+  if not initial_snap.ok:
+    await session.log(
+        f"[v3] initial deliverable snapshot failed ({initial_snap.error});"
+        f" returning uncertified summary; {budget.summary()}"
     )
-    extractor.init_conversation(
-        CONTRACT_EXTRACTOR_SYSTEM,
-        f"## Original Task Instruction\n{session.instruction}\n\n"
-        f"Build the independent governing contract at `{CONTRACT_PATH}` from"
-        " the raw inputs and read-only MCP state now. Do NOT read"
-        f" `{LEDGER_PATH}`.",
-    )
-    await session.log("[v3] starting blind independent contract extraction")
-    contract_summary = await extractor.run_until_answer(
-        stop_reserve=PUBLISH_RESERVE_SEC + REVIEW_RESERVE_SEC,
-        step_deadline_epoch=contract_deadline,
-    )
-    try:
-      raw_contract = await session.read_file(CONTRACT_PATH)
-      contract_text = raw_contract.decode("utf-8", "replace").strip()
-    except (taskbridge.TaskError, ValueError, RuntimeError):
-      contract_text = contract_summary.strip()
+    return summary
 
-  contract_material = contract_text or session.instruction
-  contract_fingerprint = hashlib.sha256(
-      contract_material.encode("utf-8")
-  ).hexdigest()
-  await session.log(
-      f"[v3] contract fingerprint={contract_fingerprint[:12]}"
-      f" ({len(contract_material)} chars); {budget.summary()}"
+  initial_candidate = gates.Candidate.from_manifest(initial_snap.files, summary)
+  initial_backup_ok = await backup_deliverables(
+      session, initial_snap.files, initial_candidate.fingerprint()[:16]
   )
+  if not initial_backup_ok:
+    await session.log(
+        "[v3] WARNING: initial deliverable backup failed; repair rollback"
+        " unavailable"
+    )
 
-  # Track latest on-disk deliverables so rollback can restore last_reviewed.
+  # Disable live final_message overwrite during repairs; publish atomically.
+  worker.record_final = False
   state = {
       "round": 0,
-      "disk_files": dict(initial_files),
-      "disk_fp": initial_candidate.fingerprint(),
+      "disk_files": dict(initial_snap.files),
+      "backed_up_fps": (
+          {initial_candidate.fingerprint()} if initial_backup_ok else set()
+      ),
   }
 
   async def verify_candidate(
@@ -2221,89 +2487,155 @@ async def solve(session: taskbridge.Session) -> str:
   ) -> gates.Receipt:
     state["round"] += 1
     rno = state["round"]
-    pre_hashes = await snapshot_deliverables(
-        session, baseline_hashes, worker.touched_paths
-    )
-    ledger_status, _, ledger_sha, ledger_lines = (
-        await worker.read_ledger_status()
-    )
-    ledger_preview = await worker.read_ledger_text()
-    contract_excerpt = (
-        contract_text[:18_000]
-        if contract_text
-        else "(no separate contract file; derive directly from task instruction"
-        " and raw input files)"
-    )
-    review_prompt = (
-        f"## Verification Round {rno}\n"
-        f"Candidate Fingerprint: `{candidate.fingerprint()[:16]}`\n"
-        f"Contract Fingerprint: `{contract_fingerprint[:12]}`\n\n"
-        f"## Original Task Instruction\n{session.instruction}\n\n"
-        f"## Independent Governing Contract ({CONTRACT_PATH})\n"
-        f"{contract_excerpt}\n\n"
-        f"## Final On-Disk Deliverables (SHA-256 verified)\n"
-        f"{_format_manifest(dict(candidate.file_hashes))}\n\n"
-        f"## Worker Ledger ({LEDGER_PATH}: status={ledger_status},"
-        f" lines={ledger_lines}, sha256={ledger_sha[:12]})\n"
-        f"{ledger_preview or '(not written)'}\n\n"
-        f"## Engineer's Draft Final Summary\n"
-        f"{candidate.final_message or '(empty)'}\n\n"
-        "Audit ALL SIX GATES directly from the final on-disk bytes now. Output"
-        " the 6 GATE lines with concrete evidence locators followed by"
-        " `VERDICT: PASS`, `VERDICT: FAIL`, or `VERDICT: UNKNOWN`."
-    )
-    verifier = Agent(
-        session, registry, role="verifier", record_final=False, budget=budget
-    )
-    verifier.init_conversation(VERIFIER_SYSTEM, review_prompt)
-    step_end = min(review_limit, loop.time() + VERIFIER_MAX_STEP_SEC)
-    await session.log(
-        f"[v3] starting independent verifier round {rno}"
-        f" (budget {int(max(0.0, step_end - loop.time()))}s;"
-        f" {budget.summary()})"
-    )
-    verdict_text = await verifier.run_until_answer(
-        stop_reserve=PUBLISH_RESERVE_SEC,
-        step_deadline_epoch=step_end,
-    )
-    await session.log(f"[v3] verifier round {rno} output: {verdict_text[:1500]}")
+    try:
+      pre_snap = await snapshot_deliverables(
+          session, baseline_hashes, worker.touched_paths
+      )
+      if not pre_snap.ok or sorted(pre_snap.files.items()) != list(
+          candidate.file_hashes
+      ):
+        await session.log(
+            f"[v3] pre-audit disk mismatch or scan error ({pre_snap.error});"
+            " returning UNKNOWN receipt"
+        )
+        return gates.Receipt(
+            candidate_fingerprint="PRE_AUDIT_MISMATCH",
+            contract_fingerprint=contract_fingerprint,
+            checks={},
+            raw_verdict_text="",
+            top_verdict=gates.Verdict.UNKNOWN,
+        )
 
-    # Enforce read-only invariance: if Verifier mutated deliverables, invalidate.
-    post_hashes = await snapshot_deliverables(
-        session, baseline_hashes, worker.touched_paths
-    )
-    if post_hashes != pre_hashes:
+      # Host-side deterministic structural integrity check on final bytes.
+      host_ok, host_issues = await host_check_deliverables(
+          session, pre_snap.files
+      )
+      if not host_ok:
+        await session.log(
+            f"[v3] host integrity check errored: {host_issues}; UNKNOWN"
+        )
+        return gates.Receipt(
+            candidate_fingerprint="HOST_CHECK_ERROR",
+            contract_fingerprint=contract_fingerprint,
+            checks={},
+            raw_verdict_text="\n".join(host_issues),
+            top_verdict=gates.Verdict.UNKNOWN,
+        )
+
+      ledger_status, _, ledger_sha, ledger_lines = (
+          await worker.read_ledger_status()
+      )
+      ledger_preview = await worker.read_ledger_text()
+      contract_excerpt = (
+          contract_text[:18_000]
+          if contract_text
+          else "(MISSING independent contract — mark unverified gates UNKNOWN)"
+      )
+      host_note = (
+          "PASS (all modified deliverables non-empty, valid ZIP/JSON/CSV)"
+          if not host_issues
+          else "FAIL: " + "; ".join(host_issues[:20])
+      )
+      review_prompt = (
+          f"## Verification Round {rno}\n"
+          f"Candidate Fingerprint: `{candidate.fingerprint()[:16]}`\n"
+          f"Contract Fingerprint: `{contract_fingerprint[:12] or 'MISSING'}`\n"
+          f"Host Mechanical Integrity Pre-Check: {host_note}\n\n"
+          f"## Original Task Instruction\n{session.instruction}\n\n"
+          f"## Independent Governing Contract ({CONTRACT_PATH})\n"
+          f"{contract_excerpt}\n\n"
+          f"## Final On-Disk Deliverables (full streaming SHA-256)\n"
+          f"{_format_manifest(dict(candidate.file_hashes))}\n\n"
+          f"## Worker Ledger ({LEDGER_PATH}: status={ledger_status},"
+          f" lines={ledger_lines}, sha256={ledger_sha[:12]})\n"
+          f"{ledger_preview or '(not written)'}\n\n"
+          f"## Engineer's Draft Final Summary\n"
+          f"{candidate.final_message or '(empty)'}\n\n"
+          "Audit ALL SIX GATES directly from the final on-disk bytes now."
+          " Output the 6 GATE lines with concrete evidence locators followed by"
+          " `VERDICT: PASS`, `VERDICT: FAIL`, or `VERDICT: UNKNOWN`."
+      )
+      verifier = Agent(
+          session, registry, role="verifier", record_final=False, budget=budget
+      )
+      verifier.init_conversation(VERIFIER_SYSTEM, review_prompt)
+      step_end = min(review_limit, loop.time() + VERIFIER_MAX_STEP_SEC)
       await session.log(
-          f"[v3] WARNING: deliverable hashes changed during verifier round"
-          f" {rno}; invalidating receipt as UNKNOWN"
+          f"[v3] starting independent verifier round {rno}"
+          f" (budget {int(max(0.0, step_end - loop.time()))}s;"
+          f" {budget.summary()})"
       )
-      return gates.Receipt(
-          candidate_fingerprint="MUTATED_DURING_AUDIT",
-          contract_fingerprint=contract_fingerprint,
-          checks={},
-          raw_verdict_text=verdict_text,
-          top_verdict=gates.Verdict.UNKNOWN,
+      verdict_text = await verifier.run_until_answer(
+          stop_reserve=eff_publish_reserve,
+          step_deadline_epoch=step_end,
+      )
+      await session.log(
+          f"[v3] verifier round {rno} output: {verdict_text[:1500]}"
       )
 
-    top_verdict, checks = gates.parse_verifier_report(
-        verdict_text,
-        required_gates=gates.REQUIRED_GATES,
-    )
-    return gates.Receipt(
-        candidate_fingerprint=candidate.fingerprint(),
-        contract_fingerprint=contract_fingerprint,
-        checks=checks,
-        raw_verdict_text=verdict_text,
-        top_verdict=top_verdict,
-    )
+      # Enforce post-audit read-only invariance against exact candidate hashes.
+      post_snap = await snapshot_deliverables(
+          session, baseline_hashes, worker.touched_paths
+      )
+      if not post_snap.ok or sorted(post_snap.files.items()) != list(
+          candidate.file_hashes
+      ):
+        await session.log(
+            f"[v3] WARNING: post-audit disk mismatch during round {rno}"
+            f" ({post_snap.error}); invalidating receipt as UNKNOWN"
+        )
+        return gates.Receipt(
+            candidate_fingerprint="POST_AUDIT_MISMATCH",
+            contract_fingerprint=contract_fingerprint,
+            checks={},
+            raw_verdict_text=verdict_text,
+            top_verdict=gates.Verdict.UNKNOWN,
+        )
+
+      top_verdict, checks = gates.parse_verifier_report(
+          verdict_text,
+          required_gates=gates.REQUIRED_GATES,
+          allow_na_gates=allow_na_gates,
+      )
+      # Host mechanical integrity failures ALWAYS override GATE1_DELIVERABLES.
+      if host_issues:
+        checks = dict(checks)
+        checks["GATE1_DELIVERABLES"] = gates.Check(
+            gates.Verdict.FAIL, "host_check:" + "; ".join(host_issues[:10])
+        )
+        top_verdict = gates.Verdict.FAIL
+        verdict_text = (
+            "HOST MECHANICAL INTEGRITY FAILURES:\n"
+            + "\n".join(f"- {x}" for x in host_issues[:20])
+            + "\n\n"
+            + verdict_text
+        )
+
+      return gates.Receipt(
+          candidate_fingerprint=candidate.fingerprint(),
+          contract_fingerprint=contract_fingerprint,
+          checks=checks,
+          raw_verdict_text=verdict_text,
+          top_verdict=top_verdict,
+      )
+    finally:
+      budget.remaining_audits = max(0, budget.remaining_audits - 1)
 
   async def repair_candidate(
       candidate: gates.Candidate, receipt: gates.Receipt, repair_limit: float
   ) -> gates.Candidate:
     rno = state["round"]
-    await backup_deliverables(
-        session, state["disk_files"], candidate.fingerprint()[:16]
-    )
+    if candidate.fingerprint() not in state["backed_up_fps"]:
+      ok = await backup_deliverables(
+          session, dict(candidate.file_hashes), candidate.fingerprint()[:16]
+      )
+      if not ok:
+        await session.log(
+            "[v3] repair aborted: failed to back up pre-repair snapshot"
+        )
+        return candidate
+      state["backed_up_fps"].add(candidate.fingerprint())
+
     worker.messages.append({
         "role": "user",
         "content": (
@@ -2318,22 +2650,33 @@ async def solve(session: taskbridge.Session) -> str:
         ),
     })
     updated_summary = await worker.run_until_answer(
-        stop_reserve=PUBLISH_RESERVE_SEC + REVIEW_RESERVE_SEC,
+        stop_reserve=eff_publish_reserve + eff_review_reserve,
         step_deadline_epoch=repair_limit,
     )
     updated_summary = updated_summary or candidate.final_message
-    new_files = await snapshot_deliverables(
+    new_snap = await snapshot_deliverables(
         session, baseline_hashes, worker.touched_paths
     )
-    repaired = gates.Candidate.from_manifest(new_files, updated_summary)
-    await backup_deliverables(session, new_files, repaired.fingerprint()[:16])
-    state["disk_files"] = dict(new_files)
-    state["disk_fp"] = repaired.fingerprint()
+    if not new_snap.ok:
+      await session.log(
+          f"[v3] post-repair snapshot failed ({new_snap.error}); returning"
+          " previous candidate for rollback check"
+      )
+      return candidate
+    repaired = gates.Candidate.from_manifest(new_snap.files, updated_summary)
+    if await backup_deliverables(
+        session, new_snap.files, repaired.fingerprint()[:16]
+    ):
+      state["backed_up_fps"].add(repaired.fingerprint())
+    state["disk_files"] = dict(new_snap.files)
     return repaired
 
   audit_deadline = (
       loop.time() + 1800.0 if task_deadline is None else task_deadline
   )
+  # Only allow empty filesystem artifacts when MCP servers exist AND no files
+  # were created (e.g., pure MCP world-app email/ticket response tasks).
+  allow_empty = mcp_applicable and not initial_snap.files
   result = await gates.audit_with_repairs(
       initial_candidate,
       contract_fingerprint,
@@ -2341,30 +2684,53 @@ async def solve(session: taskbridge.Session) -> str:
       audit_deadline,
       verify_candidate,
       repair_candidate,
-      max_repairs=MAX_VERIFY_ROUNDS,
-      review_reserve=float(REVIEW_RESERVE_SEC),
-      publish_reserve=float(PUBLISH_RESERVE_SEC),
+      max_repairs=MAX_REPAIR_ROUNDS,
+      review_reserve=eff_review_reserve,
+      publish_reserve=eff_publish_reserve,
+      allow_empty_artifacts=allow_empty,
   )
 
-  # Re-scan live disk after audit_with_repairs so even a cancelled/timed-out
-  # repair that partially mutated disk is detected and cleanly rolled back.
-  live_files = await snapshot_deliverables(
+  # Publish verification: re-scan live disk and verify byte-for-byte match
+  # against `result.candidate`, restoring + re-hashing if tail edits drifted.
+  live_snap = await snapshot_deliverables(
       session, baseline_hashes, worker.touched_paths
   )
-  if sorted(live_files.items()) != list(result.candidate.file_hashes):
-    restored = await restore_deliverables(
-        session, result.candidate.fingerprint()[:16], live_files
+  final_verdict = result.verdict
+  final_certified = result.certified_fingerprint
+  if not live_snap.ok:
+    final_verdict = gates.Verdict.UNKNOWN
+    final_certified = None
+    await session.log(
+        f"[v3] WARNING: final publish scan failed ({live_snap.error});"
+        " uncertified"
     )
+  elif sorted(live_snap.files.items()) != list(result.candidate.file_hashes):
+    restored = await restore_deliverables(
+        session, result.candidate.fingerprint()[:16], live_snap.files
+    )
+    verify_snap = await snapshot_deliverables(
+        session, baseline_hashes, worker.touched_paths
+    )
+    rollback_verified = (
+        restored
+        and verify_snap.ok
+        and sorted(verify_snap.files.items())
+        == list(result.candidate.file_hashes)
+    )
+    if not rollback_verified:
+      final_verdict = gates.Verdict.UNKNOWN
+      final_certified = None
     await session.log(
         f"[v3] rolled back unverified tail edit to candidate"
-        f" {result.candidate.fingerprint()[:12]} (restored={restored})"
+        f" {result.candidate.fingerprint()[:12]}"
+        f" (restored={restored}, verified={rollback_verified})"
     )
 
   session.final_message = result.candidate.final_message
   await session.log(
-      f"[v3] audit complete: verdict={result.verdict.value},"
+      f"[v3] audit complete: verdict={final_verdict.value},"
       f" history={[v.value for v in result.history]},"
-      f" certified={bool(result.certified_fingerprint)};"
+      f" certified={bool(final_certified)};"
       f" {budget.summary()}"
   )
   return result.candidate.final_message
