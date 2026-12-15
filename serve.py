@@ -1144,30 +1144,40 @@ for p in paths:
                     if n != 1 or pp.is_absolute() or ".." in pp.parts or "\\" in name:
                         issues.append(f"ambiguous_zip_member:{p}:{name}")
                         break
-                # Verify contract-required members for matching archive names.
-                member_set_lower = {m.lower() for m in file_members}
-                member_bases = {pathlib.PurePosixPath(m).name.lower() for m in file_members}
+                # Verify contract-required members with exact directory fidelity.
+                norm_members = {m.lstrip("./"): m for m in file_members}
                 for req_arch, req_members in arch_reqs.items():
-                    ra = req_arch.replace("\\", "/").lower()
-                    if base_name == ra or norm_p.endswith("/" + ra) or norm_p == ra:
+                    ra = req_arch.replace("\\", "/").lstrip("./")
+                    ra_l = ra.lower()
+                    if base_name == ra_l or norm_p.endswith("/" + ra_l) or norm_p == ra_l:
                         for rm in req_members:
-                            rml = rm.replace("\\", "/").lower()
-                            if rml not in member_set_lower and pathlib.PurePosixPath(rml).name not in member_bases:
+                            rm_norm = rm.replace("\\", "/").lstrip("./")
+                            matched_member = None
+                            if "/" in rm_norm:
+                                # Directory-qualified member: require EXACT path match!
+                                if rm_norm in norm_members:
+                                    matched_member = norm_members[rm_norm]
+                            else:
+                                # Bare filename: match exact basename.
+                                if rm_norm in norm_members:
+                                    matched_member = norm_members[rm_norm]
+                                else:
+                                    for m in file_members:
+                                        if pathlib.PurePosixPath(m).name == rm_norm:
+                                            matched_member = m
+                                            break
+                            if matched_member is None:
                                 issues.append(f"missing_zip_member:{p}:{rm}")
                             else:
-                                # Check matched member is non-blank (and valid JSON/CSV).
-                                for m in file_members:
-                                    if m.lower() == rml or pathlib.PurePosixPath(m).name.lower() == pathlib.PurePosixPath(rml).name:
-                                        raw = z.read(m)
-                                        if not raw.strip():
-                                            issues.append(f"blank_zip_member:{p}:{m}")
-                                        elif m.lower().endswith(".json"):
-                                            json.loads(raw.decode("utf-8-sig"))
-                                        elif m.lower().endswith(".csv"):
-                                            rows = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
-                                            if len(rows) < 2:
-                                                issues.append(f"empty_zip_csv:{p}:{m}")
-                                        break
+                                raw = z.read(matched_member)
+                                if not raw.strip():
+                                    issues.append(f"blank_zip_member:{p}:{matched_member}")
+                                elif matched_member.lower().endswith(".json"):
+                                    json.loads(raw.decode("utf-8-sig"))
+                                elif matched_member.lower().endswith(".csv"):
+                                    rows = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
+                                    if len(rows) < 2:
+                                        issues.append(f"empty_zip_csv:{p}:{matched_member}")
         elif ext == ".json":
             with open(p, "r", encoding="utf-8-sig") as f:
                 def _u(pairs):
@@ -1228,23 +1238,32 @@ async def _read_spilled_manifest(
     session: taskbridge.Session,
     meta: dict[str, Any],
     timeout_sec: int,
+    *,
+    deadline: float | None = None,
 ) -> tuple[bytes | None, str]:
-  """Reads a spilled JSON manifest in 48 KB base64 chunks and verifies SHA-256."""
+  """Reads a spilled JSON manifest in 48 KB base64 chunks under shared deadline."""
   path = str(meta.get("path") or "")
   total_bytes = int(meta.get("bytes") or 0)
   expected_sha = str(meta.get("sha256") or "")
   if not path or total_bytes <= 0 or not expected_sha:
     return None, "invalid_spill_meta"
+  loop = asyncio.get_running_loop()
   chunks: list[bytes] = []
   offset = 0
   while offset < total_bytes:
+    per_timeout = max(5, int(timeout_sec))
+    if deadline is not None:
+      rem = deadline - loop.time()
+      if rem < 2.0:
+        return None, "chunk_deadline_exceeded"
+      per_timeout = max(2, min(per_timeout, int(rem)))
     cmd = (
         f"python3 -c {shlex.quote(_READ_CHUNK_PY)} "
         f"{base64.b64encode(path.encode('utf-8')).decode('ascii')} "
         f"{offset} {_SNAP_CHUNK_BYTES}"
     )
     try:
-      res = await session.exec(cmd, max(5, int(timeout_sec)))
+      res = await session.exec(cmd, per_timeout)
     except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
       return None, f"chunk_exec_error:{exc}"
     b64_payload, err = _extract_marked_payload(res, "__PLE_CHUNK__:")
@@ -1267,9 +1286,19 @@ async def _read_spilled_manifest(
 
 
 async def scan_workspace_hashes(
-    session: taskbridge.Session, timeout_sec: int = 45
+    session: taskbridge.Session,
+    timeout_sec: int = 45,
+    *,
+    deadline: float | None = None,
 ) -> SnapshotResult:
   """Full streaming SHA-256 scan with chunked spill support & truncation guard."""
+  loop = asyncio.get_running_loop()
+  eff_timeout = max(5, int(timeout_sec))
+  if deadline is not None:
+    rem = deadline - loop.time()
+    if rem < 2.0:
+      return SnapshotResult(False, {}, "snapshot_deadline_exceeded")
+    eff_timeout = max(2, min(eff_timeout, int(rem)))
   roots_json = json.dumps(_deliverable_roots(session))
   spill_path = posixpath.join(SNAPSHOT_ROOT, "_snap_manifest.json")
   cmd = (
@@ -1279,7 +1308,7 @@ async def scan_workspace_hashes(
       f"{_SNAP_INLINE_MAX_BYTES}"
   )
   try:
-    res = await session.exec(cmd, max(5, int(timeout_sec)))
+    res = await session.exec(cmd, eff_timeout)
   except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
     return SnapshotResult(False, {}, f"exec_error:{exc}")
 
@@ -1303,7 +1332,9 @@ async def scan_workspace_hashes(
       meta = json.loads(meta_str)
     except ValueError as exc:
       return SnapshotResult(False, {}, f"spill_meta_json_error:{exc}")
-    data_bytes, err = await _read_spilled_manifest(session, meta, timeout_sec)
+    data_bytes, err = await _read_spilled_manifest(
+        session, meta, timeout_sec, deadline=deadline
+    )
     if err or data_bytes is None:
       return SnapshotResult(False, {}, err)
     try:
@@ -1330,6 +1361,21 @@ async def scan_workspace_hashes(
     )
   except ValueError as exc:
     return SnapshotResult(False, {}, f"snapshot_json_error:{exc}")
+
+
+def _diff_workspace(
+    baseline: dict[str, str],
+    current_full: dict[str, str],
+    touched_paths: list[str] | None = None,
+) -> tuple[dict[str, str], list[str]]:
+  """Unified workspace diff: returns `(changed_or_new, deleted_baseline)`."""
+  changed = {p: h for p, h in current_full.items() if baseline.get(p) != h}
+  if touched_paths:
+    for p in touched_paths:
+      if p in current_full and p not in changed:
+        changed[p] = current_full[p]
+  missing_baseline = sorted(p for p in baseline if p not in current_full)
+  return changed, missing_baseline
 
 
 async def snapshot_deliverables(
@@ -1405,7 +1451,9 @@ async def host_check_deliverables(
   if contract_spec is not None and contract_spec.required_files:
     issues.extend(
         gates.reconcile_required_deliverables(
-            contract_spec.required_files, deliverables
+            contract_spec.required_files,
+            deliverables,
+            workdir=getattr(session, "workdir", ""),
         )
     )
   if not deliverables:
@@ -1466,6 +1514,8 @@ class Agent:
     self.vision_supported = True
     self._pending_images: list[tuple[str, str, str]] = []
     self.touched_paths: list[str] = []
+    self.readonly_violations: list[str] = []
+    self.mcp_read_calls: int = 0
     left = self.session.time_left()
     self.finish_margin = (
         FINISH_MARGIN_SEC
@@ -2182,12 +2232,15 @@ class Agent:
           return f"error: no tool named {name!r}; use mcp_find"
       if name in self.registry.tools_map:
         if self.readonly and name not in self.registry.readonly_names:
+          self.readonly_violations.append(f"mcp:{name}")
           return (
               f"error: {self.role} is read-only; mutating MCP tool {name!r}"
               " is blocked"
           )
         server, t = self.registry.tools_map[name]
         text, images = await server.call(t["name"], args)
+        if self.readonly:
+          self.mcp_read_calls += 1
         if images:
           self._pending_images.extend(images)
         return clip(text)
@@ -2245,6 +2298,7 @@ class Agent:
     if self.readonly:
       safe, reason = gates.is_bash_readonly_safe(command)
       if not safe:
+        self.readonly_violations.append(f"bash:{reason}")
         return (
             f"error: {self.role} is read-only; blocked mutating bash command"
             f" ({reason}). Only /tmp/_ple_verify/ may be written."
@@ -2701,16 +2755,12 @@ async def solve(session: taskbridge.Session) -> str:
         f" returning uncertified summary; {budget.summary()}"
     )
     return summary
-  initial_changed = {
-      p: h
-      for p, h in initial_full_snap.files.items()
-      if baseline_hashes.get(p) != h
-  }
-  for p in worker.touched_paths:
-    if p in initial_full_snap.files and p not in initial_changed:
-      initial_changed[p] = initial_full_snap.files[p]
-
-  initial_candidate = gates.Candidate.from_manifest(initial_changed, summary)
+  initial_changed, initial_missing = _diff_workspace(
+      baseline_hashes, initial_full_snap.files, worker.touched_paths
+  )
+  initial_candidate = gates.Candidate.from_manifest(
+      initial_changed, summary, missing_baseline=initial_missing
+  )
   initial_backup_ok = await backup_deliverables(
       session, initial_changed, initial_candidate.fingerprint()[:16]
   )
@@ -2724,6 +2774,7 @@ async def solve(session: taskbridge.Session) -> str:
   worker.record_final = False
   state: dict[str, Any] = {
       "round": 0,
+      "last_safe": initial_candidate,
       "full_by_fp": {initial_candidate.fingerprint(): dict(initial_full_snap.files)},
       "backed_up_fps": (
           {initial_candidate.fingerprint()} if initial_backup_ok else set()
@@ -2832,6 +2883,20 @@ async def solve(session: taskbridge.Session) -> str:
           f"[v3] verifier round {rno} output: {verdict_text[:1500]}"
       )
 
+      # Any attempted read-only violation by the auditor invalidates the round.
+      if verifier.readonly_violations:
+        await session.log(
+            f"[v3] WARNING: auditor attempted forbidden write in round {rno}"
+            f" ({verifier.readonly_violations}); invalidating receipt as UNKNOWN"
+        )
+        return gates.Receipt(
+            candidate_fingerprint="AUDITOR_READONLY_VIOLATION",
+            contract_fingerprint=contract_spec.fingerprint,
+            checks={},
+            raw_verdict_text=verdict_text,
+            top_verdict=gates.Verdict.UNKNOWN,
+        )
+
       # Enforce full-workspace read-only invariance (both inputs & deliverables).
       post_full = await scan_workspace_hashes(session)
       if not post_full.ok or post_full.files != expected_full:
@@ -2875,6 +2940,22 @@ async def solve(session: taskbridge.Session) -> str:
         )
         if top_verdict is gates.Verdict.PASS:
           top_verdict = gates.Verdict.UNKNOWN
+
+      # Pure-MCP empty-file certification requires actual read-only MCP readback.
+      if (
+          mcp_configured
+          and not mcp_unavailable
+          and not candidate.has_artifacts
+          and verifier.mcp_read_calls <= 0
+      ):
+        checks["GATE5_MCP_STATE"] = gates.Check(
+            gates.Verdict.UNKNOWN, "mcp_no_readback_executed"
+        )
+        if top_verdict is gates.Verdict.PASS:
+          top_verdict = gates.Verdict.UNKNOWN
+
+      if top_verdict in (gates.Verdict.PASS, gates.Verdict.FAIL) and not candidate.missing_baseline:
+        state["last_safe"] = candidate
 
       return gates.Receipt(
           candidate_fingerprint=candidate.fingerprint(),
@@ -2932,18 +3013,19 @@ async def solve(session: taskbridge.Session) -> str:
           " previous candidate for rollback check"
       )
       return candidate
-    new_changed = {
-        p: h for p, h in new_full.files.items() if baseline_hashes.get(p) != h
-    }
-    for p in worker.touched_paths:
-      if p in new_full.files and p not in new_changed:
-        new_changed[p] = new_full.files[p]
-    repaired = gates.Candidate.from_manifest(new_changed, updated_summary)
-    if await backup_deliverables(
-        session, new_changed, repaired.fingerprint()[:16]
+    new_changed, new_missing = _diff_workspace(
+        baseline_hashes, new_full.files, worker.touched_paths
+    )
+    repaired = gates.Candidate.from_manifest(
+        new_changed, updated_summary, missing_baseline=new_missing
+    )
+    rep_fp = repaired.fingerprint()
+    if rep_fp not in state["full_by_fp"]:
+      state["full_by_fp"][rep_fp] = dict(new_full.files)
+    if rep_fp not in state["backed_up_fps"] and await backup_deliverables(
+        session, new_changed, rep_fp[:16]
     ):
-      state["backed_up_fps"].add(repaired.fingerprint())
-    state["full_by_fp"][repaired.fingerprint()] = dict(new_full.files)
+      state["backed_up_fps"].add(rep_fp)
     return repaired
 
   audit_deadline = (
@@ -2957,18 +3039,73 @@ async def solve(session: taskbridge.Session) -> str:
       and contract_spec.valid
       and not contract_spec.required_files
   )
-  result = await gates.audit_with_repairs(
-      initial_candidate,
-      contract_spec.fingerprint,
-      gates.REQUIRED_GATES,
-      audit_deadline,
-      verify_candidate,
-      repair_candidate,
-      max_repairs=MAX_REPAIR_ROUNDS,
-      review_reserve=eff_review_reserve,
-      publish_reserve=eff_publish_reserve,
-      allow_empty_artifacts=allow_empty,
-  )
+
+  async def _reconcile_disk_to_candidate(
+      target: gates.Candidate, pub_deadline: float
+  ) -> tuple[bool, bool, str]:
+    """Ensures disk matches `target`; returns `(needs_restore, ok, detail)`."""
+    expected_full = state["full_by_fp"].get(target.fingerprint())
+    live_full = await scan_workspace_hashes(
+        session, timeout_sec=30, deadline=pub_deadline
+    )
+    if not live_full.ok or expected_full is None:
+      return True, False, f"scan_failed:{live_full.error}"
+    if live_full.files == expected_full:
+      return False, True, "already_matched"
+    rem_pub = pub_deadline - loop.time()
+    if rem_pub < 8.0:
+      return True, False, f"insufficient_publish_time:{rem_pub:.1f}s"
+    restored = await restore_deliverables(
+        session,
+        target.fingerprint()[:16],
+        live_full.files,
+        baseline_tag=BASELINE_TAG,
+        timeout_sec=max(5, min(30, int(rem_pub))),
+    )
+    verify_full = await scan_workspace_hashes(
+        session, timeout_sec=25, deadline=pub_deadline
+    )
+    verified = (
+        restored and verify_full.ok and verify_full.files == expected_full
+    )
+    return True, verified, f"restored={restored}, verified={verified}"
+
+  try:
+    result = await gates.audit_with_repairs(
+        initial_candidate,
+        contract_spec.fingerprint,
+        gates.REQUIRED_GATES,
+        audit_deadline,
+        verify_candidate,
+        repair_candidate,
+        max_repairs=MAX_REPAIR_ROUNDS,
+        review_reserve=eff_review_reserve,
+        publish_reserve=eff_publish_reserve,
+        allow_empty_artifacts=allow_empty,
+    )
+  except asyncio.CancelledError:
+    safe_target: gates.Candidate = state["last_safe"]
+    cancel_deadline = loop.time() + max(15.0, min(45.0, eff_publish_reserve))
+    try:
+      _, ok_cancel, detail_cancel = await _reconcile_disk_to_candidate(
+          safe_target, cancel_deadline
+      )
+      await session.log(
+          f"[v3] cancelled during audit; rolled back to"
+          f" {safe_target.fingerprint()[:12]} ({detail_cancel})"
+      )
+      if ok_cancel:
+        session.final_message = safe_target.final_message
+      else:
+        session.final_message = (
+            "[UNVERIFIED: task cancelled during repair and rollback could not"
+            f" be verified ({detail_cancel})]"
+        )
+    except Exception:
+      session.final_message = (
+          "[UNVERIFIED: task cancelled during repair; disk state unverified]"
+      )
+    raise
 
   # Unified publish & rollback phase under a single absolute deadline.
   publish_deadline = (
@@ -2976,64 +3113,34 @@ async def solve(session: taskbridge.Session) -> str:
       if task_deadline is not None
       else loop.time() + eff_publish_reserve
   )
-
-  def _pub_timeout(cap: int = 30) -> int:
-    return max(5, min(cap, int(publish_deadline - loop.time())))
-
-  expected_final_full = state["full_by_fp"].get(result.candidate.fingerprint())
-  live_full = await scan_workspace_hashes(session, timeout_sec=_pub_timeout(30))
+  needs_restore, disk_ok, detail = await _reconcile_disk_to_candidate(
+      result.candidate, publish_deadline
+  )
   final_verdict = result.verdict
   final_certified = result.certified_fingerprint
+  published_message = result.candidate.final_message
 
-  if not live_full.ok or expected_final_full is None:
-    final_verdict = gates.Verdict.UNKNOWN
-    final_certified = None
-    await session.log(
-        f"[v3] WARNING: final publish scan failed ({live_full.error});"
-        " uncertified"
-    )
-  elif live_full.files != expected_final_full:
-    rem_pub = publish_deadline - loop.time()
-    if rem_pub < 8.0:
-      restored = False
-      rollback_verified = False
-      await session.log(
-          f"[v3] WARNING: insufficient publish time ({rem_pub:.1f}s) for"
-          " rollback; leaving disk untouched and marking UNKNOWN"
-      )
-    else:
-      restored = await restore_deliverables(
-          session,
-          result.candidate.fingerprint()[:16],
-          live_full.files,
-          baseline_tag=BASELINE_TAG,
-          timeout_sec=_pub_timeout(30),
-      )
-      verify_full = await scan_workspace_hashes(
-          session, timeout_sec=_pub_timeout(25)
-      )
-      rollback_verified = (
-          restored
-          and verify_full.ok
-          and verify_full.files == expected_final_full
-      )
-    if not rollback_verified:
-      final_verdict = gates.Verdict.UNKNOWN
-      final_certified = None
+  if needs_restore:
     await session.log(
         f"[v3] rolled back unverified tail edit to candidate"
-        f" {result.candidate.fingerprint()[:12]}"
-        f" (restored={restored}, verified={rollback_verified})"
+        f" {result.candidate.fingerprint()[:12]} ({detail})"
+    )
+  if not disk_ok:
+    final_verdict = gates.Verdict.UNKNOWN
+    final_certified = None
+    published_message = (
+        "[UNVERIFIED: final disk state could not be verified/restored"
+        f" ({detail}); prior summary withheld to avoid disk/summary mismatch]"
     )
 
-  session.final_message = result.candidate.final_message
+  session.final_message = published_message
   await session.log(
       f"[v3] audit complete: verdict={final_verdict.value},"
       f" history={[v.value for v in result.history]},"
       f" certified={bool(final_certified)};"
       f" {budget.summary()}"
   )
-  return result.candidate.final_message
+  return published_message
 
 
 if __name__ == "__main__":

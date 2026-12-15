@@ -126,6 +126,10 @@ _DELIV_CLAUSE_RE = re.compile(
     r"(?:\.(?!\s|$)|[^.\n;]){0,240}",
     re.I,
 )
+_INPUT_REF_SPLIT_RE = re.compile(
+    r"\b(?:using|from|based\s+on|given|reading|with\s+input|from\s+input)\b",
+    re.I,
+)
 _FILE_TOKEN_RE = re.compile(
     rf"(?<![A-Za-z0-9_.\-/])((?:/[A-Za-z0-9_.\-/]+)?[A-Za-z0-9_.\-]+\.(?:{_DELIV_EXTS}))\b",
     re.I,
@@ -135,19 +139,38 @@ _ZIP_CONTAIN_RE = re.compile(
     rf"((?:\.(?!\s|$)|[^.\n;]){{1,200}})",
     re.I,
 )
-_CONTRACT_JSON_RE = re.compile(
-    r"```json\s*(\{.*?\})\s*```",
-    re.S | re.I,
-)
+_JSON_FENCE_OPEN_RE = re.compile(r"```json\b", re.I)
+_CONTRACT_JSON_RE = re.compile(r"```json\s*(.*?)\s*```", re.S | re.I)
 _ACK_ONLY_RE = re.compile(
     r"^(?:contract\s+(?:saved|written|extracted|complete|done)|ok|done)[.! ]*$",
+    re.I,
+)
+_CONTRACT_FAIL_RE = re.compile(
+    r"\b(?:failed\s+to\s+extract|unable\s+to\s+extract|cannot\s+extract|"
+    r"could\s+not\s+extract|extraction\s+failed|error\s+extracting|"
+    r"incomplete\s+contract)\b",
+    re.I,
+)
+_NEGATED_MCP_RE = re.compile(
+    r"\b(?:no\s+mcp\s+(?:actions?|servers?|tools?|updates?)|"
+    r"without\s+mcp|not\s+require\s+mcp|mcp\s+not\s+(?:required|applicable))\b",
+    re.I,
+)
+_POSITIVE_MCP_RE = re.compile(
+    r"\b(?:mcp|email|reply|send\s+(?:an?\s+)?email|update\s+the\s+(?:mcp|tracker)|"
+    r"tracker|ticket|work\s+order|work\s+package)\b",
+    re.I,
+)
+_PLACEHOLDER_REF_RE = re.compile(
+    r"^(?:x|ok|pass|passed|fail|failed|yes|no|done|verified|none|n/a|na|tbd|good|true|-|\.+)$",
     re.I,
 )
 
 # Pre-execution read-only bash guard for auditor/contract roles.
 _SAFE_TMP_PREFIX = "/tmp/_ple_verify"
+_QUOTED_STR_RE = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
 _REDIR_TARGET_RE = re.compile(
-    r"(?:^|[^0-9])(?:>>?|&>|1>|2>)\s*([^\s;|&]+)"
+    r"(?:^|[^0-9<>=-])(?:>>?|&>|1>|2>)(?!=)\s*([^\s;|&]+)"
 )
 _MUTATING_CMD_RE = re.compile(
     r"(?:^|[;&|]\s*)(?:sudo\s+)?("
@@ -185,72 +208,151 @@ class ContractSpec:
   reason: str = ""
 
 
+def is_substantive_reference(ref: str) -> bool:
+  """Rejects trivial 1-word placeholder strings like 'x' or 'ok'."""
+  cleaned = (ref or "").strip()
+  if len(cleaned) < 4:
+    return False
+  if _PLACEHOLDER_REF_RE.match(cleaned):
+    return False
+  return True
+
+
 def parse_contract_spec(
     contract_text: str, instruction: str = ""
 ) -> ContractSpec:
   """Validates an independent contract file and extracts deliverable obligations.
 
-  Rejects empty, missing, or acknowledgement-only strings (e.g. "Contract saved.").
+  - Rejects empty, trivial acknowledgements, failure disclaimers, truncated JSON
+    fences, invalid JSON, or malformed field types (never raises TypeError).
+  - Respects explicit JSON fields (e.g. `requires_mcp_actions: false`) and
+    avoids mistaking input file references (`using source.csv`) for deliverables.
   """
   cleaned = (contract_text or "").strip()
   if not cleaned or len(cleaned) < 24 or _ACK_ONLY_RE.match(cleaned):
     return ContractSpec(
         valid=False, fingerprint="", reason="missing_or_trivial_contract"
     )
+  if _CONTRACT_FAIL_RE.search(cleaned):
+    return ContractSpec(
+        valid=False, fingerprint="", reason="contract_extraction_failed"
+    )
+
+  # Check for truncated / unclosed ```json fences or invalid JSON inside fences.
+  json_opens = len(_JSON_FENCE_OPEN_RE.findall(cleaned))
+  json_matches = list(_CONTRACT_JSON_RE.finditer(cleaned))
+  if json_opens > len(json_matches):
+    return ContractSpec(
+        valid=False, fingerprint="", reason="truncated_contract_json"
+    )
 
   req_files: list[str] = []
   archive_map: dict[str, list[str]] = {}
-  requires_mcp = False
+  structured_mcp: bool | None = None
+  has_structured_deliverables = False
 
-  # 1. Prefer explicit machine-readable JSON block inside independent_contract.md.
-  for m in _CONTRACT_JSON_RE.finditer(cleaned):
+  for m in json_matches:
     try:
       obj = json.loads(m.group(1))
     except ValueError:
-      continue
-    if not isinstance(obj, dict):
-      continue
-    for p in obj.get("required_deliverables") or obj.get("deliverables") or []:
-      if isinstance(p, str) and p.strip():
-        req_files.append(p.strip())
-    raw_arch = obj.get("archive_members") or obj.get("required_archive_members")
-    if isinstance(raw_arch, dict):
-      for arch_name, members in raw_arch.items():
-        if isinstance(arch_name, str) and isinstance(members, list):
-          archive_map.setdefault(arch_name.strip(), []).extend(
-              str(x).strip() for x in members if str(x).strip()
-          )
-    if obj.get("requires_mcp_actions") or obj.get("mcp_actions"):
-      requires_mcp = True
-
-  # 2. Extract deliverable & archive member obligations from contract/instruction prose.
-  combined = cleaned + ("\n" + instruction if instruction else "")
-  for m in _ZIP_CONTAIN_RE.finditer(combined):
-    zname = m.group(1).strip()
-    if zname not in req_files:
-      req_files.append(zname)
-    members = _FILE_TOKEN_RE.findall(m.group(2))
-    if members:
-      archive_map.setdefault(zname, []).extend(members)
-
-  # Collect filenames mentioned in explicit delivery clauses (avoiding input-only
-  # references like "Use original.txt.").
-  for clause in _DELIV_CLAUSE_RE.findall(combined):
-    for tok in _FILE_TOKEN_RE.findall(clause):
-      # Do not treat a file mentioned solely as an archive member as a top-level file.
-      is_member_only = any(
-          tok in mlist and tok != zname for zname, mlist in archive_map.items()
+      return ContractSpec(
+          valid=False, fingerprint="", reason="invalid_contract_json"
       )
-      if not is_member_only and not tok.startswith("/tmp/"):
-        req_files.append(tok)
+    if not isinstance(obj, dict):
+      return ContractSpec(
+          valid=False, fingerprint="", reason="malformed_contract_json_root"
+      )
 
-  if re.search(
-      r"\b(?:mcp|email|reply|send\s+(?:an?\s+)?email|update\s+the\s+mcp|"
-      r"tracker|ticket|work\s+order|work\s+package)\b",
-      combined,
-      re.I,
-  ):
-    requires_mcp = True
+    if "required_deliverables" in obj or "deliverables" in obj:
+      raw_delivs = (
+          obj["required_deliverables"]
+          if "required_deliverables" in obj
+          else obj["deliverables"]
+      )
+      if not isinstance(raw_delivs, list) or not all(
+          isinstance(x, str) and x.strip() for x in raw_delivs
+      ):
+        return ContractSpec(
+            valid=False,
+            fingerprint="",
+            reason="malformed_required_deliverables_type",
+        )
+      has_structured_deliverables = True
+      for p in raw_delivs:
+        req_files.append(p.strip())
+
+    if "archive_members" in obj or "required_archive_members" in obj:
+      raw_arch = (
+          obj["archive_members"]
+          if "archive_members" in obj
+          else obj["required_archive_members"]
+      )
+      if not isinstance(raw_arch, dict):
+        return ContractSpec(
+            valid=False,
+            fingerprint="",
+            reason="malformed_archive_members_type",
+        )
+      for arch_name, members in raw_arch.items():
+        if (
+            not isinstance(arch_name, str)
+            or not arch_name.strip()
+            or not isinstance(members, list)
+            or not all(isinstance(x, str) and x.strip() for x in members)
+        ):
+          return ContractSpec(
+              valid=False,
+              fingerprint="",
+              reason="malformed_archive_members_entry",
+          )
+        archive_map.setdefault(arch_name.strip(), []).extend(
+            x.strip() for x in members
+        )
+
+    if "requires_mcp_actions" in obj or "mcp_actions" in obj:
+      raw_mcp = (
+          obj["requires_mcp_actions"]
+          if "requires_mcp_actions" in obj
+          else obj["mcp_actions"]
+      )
+      if isinstance(raw_mcp, bool):
+        structured_mcp = raw_mcp
+      elif isinstance(raw_mcp, list) and all(isinstance(x, str) for x in raw_mcp):
+        structured_mcp = bool(raw_mcp)
+      else:
+        return ContractSpec(
+            valid=False,
+            fingerprint="",
+            reason="malformed_requires_mcp_type",
+        )
+
+  # Fallback prose extraction ONLY when structured JSON did not declare fields.
+  combined = cleaned + ("\n" + instruction if instruction else "")
+  if not archive_map:
+    for m in _ZIP_CONTAIN_RE.finditer(combined):
+      zname = m.group(1).strip()
+      if not has_structured_deliverables and zname not in req_files:
+        req_files.append(zname)
+      members = _FILE_TOKEN_RE.findall(m.group(2))
+      if members:
+        archive_map.setdefault(zname, []).extend(members)
+
+  if not has_structured_deliverables:
+    for clause in _DELIV_CLAUSE_RE.findall(combined):
+      # Strip trailing input-reference phrases ("using source.csv", "from raw.txt").
+      output_part = _INPUT_REF_SPLIT_RE.split(clause, maxsplit=1)[0]
+      for tok in _FILE_TOKEN_RE.findall(output_part):
+        is_member_only = any(
+            tok in mlist and tok != zname for zname, mlist in archive_map.items()
+        )
+        if not is_member_only and not tok.startswith("/tmp/"):
+          req_files.append(tok)
+
+  if structured_mcp is not None:
+    requires_mcp = structured_mcp
+  else:
+    scrubbed = _NEGATED_MCP_RE.sub("", combined)
+    requires_mcp = bool(_POSITIVE_MCP_RE.search(scrubbed))
 
   dedup_files = tuple(dict.fromkeys(req_files))
   dedup_arch = tuple(
@@ -268,31 +370,34 @@ def parse_contract_spec(
 
 
 def is_bash_readonly_safe(command: str) -> tuple[bool, str]:
-  """Pre-execution guard preventing auditor/contract bash writes outside /tmp/_ple_verify."""
+  """Pre-execution guard preventing auditor/contract bash writes outside /tmp/_ple_verify.
+
+  Strips quoted literals before checking shell redirections so legitimate
+  Python comparisons like `python3 -c 'assert value >= 0'` are NOT blocked,
+  while still checking `_PY_WRITE_RE` on the full command.
+  """
   cmd = (command or "").strip()
   if not cmd:
     return True, ""
 
-  # Check output redirections (>, >>, &>, 1>, 2>).
-  for m in _REDIR_TARGET_RE.finditer(cmd):
+  unquoted = _QUOTED_STR_RE.sub(" '' ", cmd)
+
+  # Check shell output redirections ONLY outside quoted literals.
+  for m in _REDIR_TARGET_RE.finditer(unquoted):
     target = m.group(1).strip("'\"")
-    if target in ("/dev/null", "&1", "&2"):
+    if target in ("/dev/null", "&1", "&2", "''"):
       continue
     norm = PurePosixPath(target).as_posix()
     if not (
-        norm == _SAFE_TMP_PREFIX
-        or norm.startswith(_SAFE_TMP_PREFIX + "/")
+        norm == _SAFE_TMP_PREFIX or norm.startswith(_SAFE_TMP_PREFIX + "/")
     ) or ".." in PurePosixPath(norm).parts:
       return False, f"redirect_outside_verify_tmp:{target}"
 
-  # Check direct mutating shell utilities targeting outside /tmp/_ple_verify.
-  if _MUTATING_CMD_RE.search(cmd):
-    # Allow only when every path argument is explicitly scoped inside /tmp/_ple_verify
-    # and command is mkdir/rm/cp/mv/tee strictly inside /tmp/_ple_verify.
+  # Check direct mutating shell utilities outside quotes.
+  if _MUTATING_CMD_RE.search(unquoted):
     if _SAFE_TMP_PREFIX not in cmd:
       return False, "mutating_shell_command_outside_verify_tmp"
-    # Reject if command touches any relative or non-/tmp/_ple_verify path.
-    for tok in re.findall(r"(?:^|\s)(/[^\s;|&'\"]+|\.\.?/[^\s;|&'\"]+)", cmd):
+    for tok in re.findall(r"(?:^|\s)(/[^\s;|&'\"]+|\.\.?/[^\s;|&'\"]+)", unquoted):
       if tok.startswith("/dev/"):
         continue
       if not (
@@ -300,7 +405,7 @@ def is_bash_readonly_safe(command: str) -> tuple[bool, str]:
       ) or ".." in PurePosixPath(tok).parts:
         return False, f"mutating_command_path:{tok}"
 
-  # Check inline Python write operations targeting outside /tmp/_ple_verify.
+  # Check inline Python write calls across the full command (including quotes).
   if _PY_WRITE_RE.search(cmd) and _SAFE_TMP_PREFIX not in cmd:
     return False, "python_write_outside_verify_tmp"
 
@@ -345,35 +450,48 @@ def reconcile(
 
 
 def reconcile_required_deliverables(
-    required_files: tuple[str, ...], delivered_paths: Mapping[str, str]
+    required_files: tuple[str, ...],
+    delivered_paths: Mapping[str, str],
+    *,
+    workdir: str = "",
 ) -> list[str]:
-  """Checks every contract-required deliverable exists in delivered paths."""
+  """Checks every contract-required deliverable exists with exact path fidelity.
+
+  - Absolute required paths (`/app/out/report.json`) require EXACT equality
+    (never suffix matching like `/app/draft/app/out/report.json`).
+  - Relative directory-qualified paths (`final/report.json`) require exact
+    relative path under `workdir` (or exact trailing `/final/report.json` when
+    no workdir is supplied).
+  - Bare filenames (`report.json`) match case-sensitively by basename.
+  """
   if not required_files:
     return []
   issues: list[str] = []
   norm_delivered = {
       p.replace("\\", "/"): h for p, h in delivered_paths.items()
   }
-  basenames = {
-      PurePosixPath(p).name.lower(): p for p in norm_delivered.keys()
-  }
+  wd = workdir.replace("\\", "/").rstrip("/")
   for req in required_files:
     req_norm = req.replace("\\", "/").strip()
     if not req_norm:
       continue
     if req_norm.startswith("/"):
-      matched = any(
-          p == req_norm or p.endswith(req_norm) for p in norm_delivered
-      )
+      matched = req_norm in norm_delivered
+    elif "/" in req_norm:
+      rel = req_norm.lstrip("./")
+      if wd:
+        matched = f"{wd}/{rel}" in norm_delivered
+      else:
+        matched = any(
+            p == rel or p.endswith("/" + rel) for p in norm_delivered
+        )
     else:
-      matched = (
-          req_norm.lower() in basenames
-          or any(
-              p.lower().endswith("/" + req_norm.lower())
-              or p.lower() == req_norm.lower()
-              for p in norm_delivered
-          )
-      )
+      if wd and f"{wd}/{req_norm}" in norm_delivered:
+        matched = True
+      else:
+        matched = any(
+            PurePosixPath(p).name == req_norm for p in norm_delivered
+        )
     if not matched:
       issues.append(f"missing_required_deliverable:{req_norm}")
   return issues
@@ -465,6 +583,7 @@ class Candidate:
   package: bytes
   final_message: str
   file_hashes: tuple[tuple[str, str], ...] = ()
+  missing_baseline: tuple[str, ...] = ()
   from_manifest_mode: bool = False
 
   @classmethod
@@ -472,6 +591,8 @@ class Candidate:
       cls,
       file_hashes: Mapping[str, str] | list[tuple[str, str]],
       final_message: str,
+      *,
+      missing_baseline: list[str] | tuple[str, ...] = (),
   ) -> Candidate:
     items = (
         sorted(file_hashes.items())
@@ -479,17 +600,23 @@ class Candidate:
         else sorted(file_hashes)
     )
     normalized = tuple((str(p), str(h)) for p, h in items)
-    manifest_bytes = (
-        json.dumps(
-            normalized, separators=(",", ":"), ensure_ascii=True
-        ).encode("utf-8")
-        if normalized
-        else b""
-    )
+    missing_norm = tuple(sorted(str(p) for p in missing_baseline))
+    if normalized or missing_norm:
+      payload_obj: object = (
+          {"files": normalized, "missing": missing_norm}
+          if missing_norm
+          else normalized
+      )
+      manifest_bytes = json.dumps(
+          payload_obj, separators=(",", ":"), ensure_ascii=True
+      ).encode("utf-8")
+    else:
+      manifest_bytes = b""
     return cls(
         package=manifest_bytes,
         final_message=final_message or "",
         file_hashes=normalized,
+        missing_baseline=missing_norm,
         from_manifest_mode=True,
     )
 
@@ -582,7 +709,7 @@ def parse_verifier_report(
       raw_status = gm.group(2).upper()
       ref = (gm.group(3) or "").strip()
       if raw_status == "N/A":
-        if gate_key in allow_na_gates and ref:
+        if gate_key in allow_na_gates and is_substantive_reference(ref):
           status = Verdict.PASS
         else:
           status = Verdict.UNKNOWN
@@ -597,12 +724,11 @@ def parse_verifier_report(
     return Verdict.UNKNOWN, checks
 
   has_evidenced_fail = any(
-      c.verdict is Verdict.FAIL and c.reference.strip()
+      c.verdict is Verdict.FAIL and is_substantive_reference(c.reference)
       for k, c in checks.items()
       if k in required_gates
   )
 
-  # Contradictory FAIL gate + VERDICT: PASS stays UNKNOWN (never triggers repair!).
   if has_evidenced_fail:
     if top_verdict is Verdict.PASS:
       return Verdict.UNKNOWN, checks
@@ -616,7 +742,11 @@ def parse_verifier_report(
 
   for key in required_gates:
     chk = checks.get(key)
-    if chk is None or chk.verdict is not Verdict.PASS or not chk.reference.strip():
+    if (
+        chk is None
+        or chk.verdict is not Verdict.PASS
+        or not is_substantive_reference(chk.reference)
+    ):
       return Verdict.UNKNOWN, checks
 
   return Verdict.PASS, checks
@@ -630,13 +760,10 @@ def evaluate(
     *,
     allow_empty_artifacts: bool = False,
 ) -> Verdict:
-  """Evaluates whether `receipt` certifies `candidate` under `contract`.
-
-  Respects `receipt.top_verdict == UNKNOWN` BEFORE inspecting individual FAIL
-  gates so contradictory model reports stay UNKNOWN and never launch repairs.
-  """
+  """Evaluates whether `receipt` certifies `candidate` under `contract`."""
   if (
       (not allow_empty_artifacts and not candidate.has_artifacts)
+      or candidate.missing_baseline
       or not candidate.final_message.strip()
       or not contract
       or not required
@@ -649,23 +776,22 @@ def evaluate(
   evidence = receipt.checks
   if receipt.top_verdict is Verdict.FAIL:
     if any(
-        c.verdict is Verdict.FAIL and c.reference.strip()
+        c.verdict is Verdict.FAIL and is_substantive_reference(c.reference)
         for key, c in evidence.items()
         if key in required
     ):
       return Verdict.FAIL
     return Verdict.UNKNOWN
   if any(
-      c.verdict is Verdict.FAIL and c.reference.strip()
+      c.verdict is Verdict.FAIL and is_substantive_reference(c.reference)
       for key, c in evidence.items()
       if key in required
   ):
-    # Contradiction: top_verdict is PASS while a required gate is FAIL.
     return Verdict.UNKNOWN
   if all(
       (check := evidence.get(key))
       and check.verdict is Verdict.PASS
-      and check.reference.strip()
+      and is_substantive_reference(check.reference)
       for key in required
   ):
     return Verdict.PASS
@@ -742,7 +868,6 @@ class TokenBudget:
     return max(0, self.total_limit - self.used_total - self.inflight_reserved)
 
   def reserve_for_role(self, role: str) -> int:
-    """Dynamic verifier reserve that shrinks once audits have completed."""
     if not self.enabled:
       return 0
     if role == "worker":
@@ -788,7 +913,6 @@ class TokenBudget:
       extra_reserve: int = 0,
       bypass_role_reserve: bool = False,
   ) -> int | None:
-    """Returns admitted output cap (`<= requested_output`), or None if denied."""
     if not self.enabled:
       return max(min_output, int(requested_output))
     reserve = self._effective_reserve(role, extra_reserve, bypass_role_reserve)
@@ -875,11 +999,7 @@ async def audit_with_repairs(
     publish_reserve: float,
     allow_empty_artifacts: bool = False,
 ) -> Result:
-  """Runs bounded independent audit + repair rounds with mandatory re-read.
-
-  Catches BOTH TimeoutError and runtime provider/tool exceptions (e.g.
-  StreamCut) so control ALWAYS returns to the caller's rollback/publish block.
-  """
+  """Runs bounded independent audit + repair rounds with mandatory re-read."""
   if max_repairs < 0 or review_reserve <= 0 or publish_reserve < 0:
     raise ValueError("invalid stage limits")
   loop = asyncio.get_running_loop()
