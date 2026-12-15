@@ -1,0 +1,21 @@
+# Copyright 2026 Chen Siyu (ple-eng-verifier v3)
+# Licensed under the Apache License, Version 2.0
+
+name: ple-eng-verifier
+model_api: google-cloud/gemini-4-neon
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  COMPACT_AT_TOKENS: "450000"
+  MAX_OUTPUT_TOKENS: "48000"
+  MAX_TASK_TOKENS: "22000000"
+  VERIFIER_TOKEN_RESERVE_PCT: "0.20"
+  REASONING_EFFORT: "high"
+  VERIFY_MIN_TOTAL_SEC: "1200"
+  VERIFY_MIN_LEFT_SEC: "420"
+  VERIFY_RESERVE_PCT: "0.24"
+  REVIEW_RESERVE_SEC: "240"
+  PUBLISH_RESERVE_SEC: "90"
+  MAX_VERIFY_ROUNDS: "2"
