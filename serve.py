@@ -192,7 +192,8 @@ CRITICAL INDEPENDENCE RULES:
 2. NEVER create, modify, move, or delete any file outside `/tmp/_ple_verify/` and NEVER call mutating MCP actions.
 3. Write a concise, structured contract file to `/tmp/_ple_verify/independent_contract.md` (via bash inside `/tmp/_ple_verify/`) containing:
    - A fenced ```json block listing:
-     `{{"required_deliverables": [...], "archive_members": {{"archive.zip": [...]}}, "requires_mcp_actions": true/false}}`
+     `{{"required_deliverables": [...], "archive_members": {{"archive.zip": [...]}}, "requires_mcp_actions": true/false, "mcp_targets": [...]}}`
+     (When `requires_mcp_actions` is true, populate `"mcp_targets"` with the exact target record/work-order/ticket/document IDs or identifiers that must be verified in read-only MCP responses.)
    - Complete list of HARD engineering constraints, governing site/code factors, boolean obligations, exclusions, and GLOBAL/SHARED clauses (with exact source file/page/email anchors, applicable objects/scenarios, limits, and units);
    - Required calculations, full-scenario envelopes, spatial clearance/source-to-load reachability checks, register/takeoff reconciliation checks, and MCP world-app actions.
 4. Keep this phase fast and crisp: once `/tmp/_ple_verify/independent_contract.md` is written and verified non-empty, finish immediately with a brief confirmation (no tool call)."""
@@ -629,40 +630,114 @@ class MCPServer(taskbridge.MCPClient):
 _DRIVER_OMIT_LINE_RE = re.compile(
     r"^\[(?:image omitted:.*|[^\]]+content not shown)\]$", re.I
 )
+_MCP_META_KEYS = frozenset({
+    "ok",
+    "status",
+    "success",
+    "code",
+    "message",
+    "msg",
+    "iserror",
+    "error",
+    "meta",
+    "timestamp",
+    "request_id",
+    "trace_id",
+})
+_MCP_TRIVIAL_STATUS_VALS = frozenset({
+    "ok",
+    "success",
+    "succeeded",
+    "true",
+    "done",
+    "none",
+    "null",
+    "n/a",
+    "empty",
+})
+_MCP_ID_EXACT_KEYS = frozenset({
+    "id",
+    "uid",
+    "uuid",
+    "key",
+    "code",
+    "number",
+    "name",
+    "ref",
+    "reference",
+    "identifier",
+    "record_id",
+    "work_order_id",
+    "wo_id",
+    "ticket_id",
+    "issue_id",
+    "case_id",
+    "order_id",
+    "item_id",
+    "entity_id",
+    "object_id",
+    "project_id",
+    "asset_id",
+    "document_id",
+    "permit_id",
+    "application_id",
+})
+_MCP_ID_SUFFIXES = ("_id", "_code", "_number", "_key", "_ref", "_uid")
+_MCP_NON_IDENTITY_KEYS = frozenset({
+    "note",
+    "notes",
+    "comment",
+    "comments",
+    "description",
+    "desc",
+    "message",
+    "msg",
+    "error",
+    "query",
+    "request",
+    "requested",
+    "requested_id",
+    "search",
+    "filter",
+    "prompt",
+    "summary",
+    "body",
+    "text",
+    "trace_id",
+    "request_id",
+})
 
 
-def _has_substantive_json_value(obj: Any) -> bool:
-  """Returns True when a parsed JSON value holds non-empty domain data."""
-  if obj is None:
+def _is_identity_key(key: str) -> bool:
+  k = (key or "").strip().lower()
+  if not k or k in _MCP_NON_IDENTITY_KEYS:
     return False
-  if isinstance(obj, bool):
+  return k in _MCP_ID_EXACT_KEYS or k.endswith(_MCP_ID_SUFFIXES)
+
+
+def _has_substantive_json_value(obj: Any, *, key_hint: str = "") -> bool:
+  """Returns True when parsed JSON holds non-empty business/domain data."""
+  if obj is None or isinstance(obj, bool):
     return False
   if isinstance(obj, (int, float)):
-    return True
+    return key_hint.lower() not in _MCP_META_KEYS
   if isinstance(obj, str):
     s = obj.strip()
-    return bool(s) and s != "(no content)" and not _DRIVER_OMIT_LINE_RE.match(s)
+    if not s or s == "(no content)" or _DRIVER_OMIT_LINE_RE.match(s):
+      return False
+    if key_hint.lower() in _MCP_META_KEYS and s.lower() in _MCP_TRIVIAL_STATUS_VALS:
+      return False
+    return True
   if isinstance(obj, list):
     return any(_has_substantive_json_value(x) for x in obj)
   if isinstance(obj, dict):
     if not obj:
       return False
-    return any(_has_substantive_json_value(v) for v in obj.values())
+    return any(
+        _has_substantive_json_value(v, key_hint=str(k))
+        for k, v in obj.items()
+    )
   return False
-
-
-def _extract_json_scalars(obj: Any, out: list[str]) -> None:
-  """Collects scalar string/number values from a parsed JSON response."""
-  if isinstance(obj, dict):
-    for v in obj.values():
-      _extract_json_scalars(v, out)
-  elif isinstance(obj, list):
-    for item in obj:
-      _extract_json_scalars(item, out)
-  elif isinstance(obj, (str, int, float)) and not isinstance(obj, bool):
-    s = str(obj).strip()
-    if s:
-      out.append(s)
 
 
 def _is_valid_mcp_readback(
@@ -706,8 +781,45 @@ def _is_valid_mcp_readback(
   return True
 
 
+def _json_record_matches_target(obj: Any, tgt: str) -> bool:
+  """Checks structured JSON for an EXACT named identity match + business data."""
+  if isinstance(obj, dict):
+    if obj.get("isError") is True or obj.get("ok") is False:
+      return False
+    id_vals: list[str] = []
+    has_other_business = False
+    for k, v in obj.items():
+      ks = str(k)
+      if _is_identity_key(ks) and isinstance(v, (str, int, float)) and not isinstance(v, bool):
+        id_vals.append(str(v).strip().lower())
+      elif _has_substantive_json_value(v, key_hint=ks):
+        has_other_business = True
+    if id_vals:
+      # Named identity fields present on this object: require EXACT match
+      # (rejects WO-10420 and ignores non-identity fields like note/comment).
+      if tgt in id_vals and (has_other_business or len(obj) >= 1):
+        return True
+    # Recurse into nested dicts/lists (e.g. {"records": [{"id": "WO-1042", ...}]}).
+    for k, v in obj.items():
+      if str(k).strip().lower() in _MCP_NON_IDENTITY_KEYS:
+        continue
+      if isinstance(v, (dict, list)) and _json_record_matches_target(v, tgt):
+        return True
+    return False
+  if isinstance(obj, list):
+    for item in obj:
+      if isinstance(item, (dict, list)):
+        if _json_record_matches_target(item, tgt):
+          return True
+      elif isinstance(item, (str, int, float)) and not isinstance(item, bool):
+        if str(item).strip().lower() == tgt:
+          return True
+    return False
+  return False
+
+
 def _mcp_response_matches_target(response_text: str, target: str) -> bool:
-  """Verifies `target` appears in the MCP server's RESPONSE payload only."""
+  """Verifies `target` matches a named object identity in the RESPONSE only."""
   tgt = (target or "").strip().lower()
   if not tgt:
     return False
@@ -720,12 +832,19 @@ def _mcp_response_matches_target(response_text: str, target: str) -> bool:
     except ValueError:
       parsed = None
     if parsed is not None:
-      scalars: list[str] = []
-      _extract_json_scalars(parsed, scalars)
-      return any(
-          s.lower() == tgt or tgt in s.lower() for s in scalars
-      )
-  return tgt in stripped.lower()
+      return _json_record_matches_target(parsed, tgt)
+  # Plain-text response fallback: strict token-boundary match (rejects WO-10420)
+  # and ignore request/note echo lines.
+  pat = re.compile(
+      rf"(?<![A-Za-z0-9_-]){re.escape(tgt)}(?![A-Za-z0-9_-])", re.I
+  )
+  for line in stripped.splitlines():
+    ls = line.strip()
+    if re.match(r"^(?:note|comment|request(?:ed)?|query|error)\s*[:=]", ls, re.I):
+      continue
+    if pat.search(ls):
+      return True
+  return False
 
 
 class MCPRegistry:
@@ -1282,11 +1401,93 @@ if os.path.isdir(src_dir):
 print(copied)
 """
 
-_RESTORE_PY = r"""
+_RECOVER_TX_PY = r"""
 import base64, json, os, shutil, sys
+snap_root = base64.b64decode(sys.argv[1]).decode("utf-8")
+journal = os.path.join(snap_root, "_pending_tx.json")
+if not os.path.isfile(journal):
+    print("NO_PENDING_TX")
+    sys.exit(0)
+with open(journal, "r", encoding="utf-8") as f:
+    tx = json.load(f)
+undo_dir = tx.get("undo_dir", "")
+undo_records = tx.get("undo_records", {})
+targets = tx.get("targets", [])
+pid = os.getpid()
+errors = []
+for dst in reversed(targets):
+    bk = undo_records.get(dst)
+    try:
+        if bk is not None and os.path.isfile(bk):
+            parent = os.path.dirname(dst) or "/"
+            os.makedirs(parent, exist_ok=True)
+            rtmp = f"{dst}.ple_rec_{pid}"
+            shutil.copy2(bk, rtmp)
+            os.replace(rtmp, dst)
+        elif bk is None and os.path.isfile(dst):
+            os.remove(dst)
+    except OSError as exc:
+        errors.append(f"recover:{dst}:{exc}")
+for tmp in tx.get("staged_temps", []):
+    if os.path.isfile(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+if errors:
+    # Keep journal and undo_dir intact so a subsequent recovery can retry!
+    sys.stderr.write("RECOVER_ERRORS:" + ";".join(errors[:5]) + "\n")
+    sys.exit(6)
+try:
+    os.remove(journal)
+except OSError:
+    pass
+if undo_dir and os.path.isdir(undo_dir):
+    shutil.rmtree(undo_dir, ignore_errors=True)
+print("RECOVERED_TX:" + str(len(targets)))
+"""
+
+_RESTORE_PY = r"""
+import base64, json, os, shutil, signal, sys
 snap_dir = base64.b64decode(sys.argv[1]).decode("utf-8")
 base_dir = base64.b64decode(sys.argv[2]).decode("utf-8")
 current_paths = json.loads(base64.b64decode(sys.argv[3]).decode("utf-8"))
+snap_root = os.path.dirname(os.path.normpath(snap_dir)) or snap_dir
+journal_path = os.path.join(snap_root, "_pending_tx.json")
+
+# Replay and clear any interrupted prior publish transaction before proceeding.
+if os.path.isfile(journal_path):
+    with open(journal_path, "r", encoding="utf-8") as jf:
+        prev_tx = json.load(jf)
+    prev_undo_dir = prev_tx.get("undo_dir", "")
+    prev_records = prev_tx.get("undo_records", {})
+    prev_targets = prev_tx.get("targets", [])
+    rec_errs = []
+    for dst in reversed(prev_targets):
+        bk = prev_records.get(dst)
+        try:
+            if bk is not None and os.path.isfile(bk):
+                os.makedirs(os.path.dirname(dst) or "/", exist_ok=True)
+                rtmp = f"{dst}.ple_rec_{os.getpid()}"
+                shutil.copy2(bk, rtmp)
+                os.replace(rtmp, dst)
+            elif bk is None and os.path.isfile(dst):
+                os.remove(dst)
+        except OSError as exc:
+            rec_errs.append(f"prev_recover:{dst}:{exc}")
+    for tmp in prev_tx.get("staged_temps", []):
+        if os.path.isfile(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    if rec_errs:
+        sys.stderr.write("RESTORE_ERRORS:" + ";".join(rec_errs[:5]) + "\n")
+        sys.exit(5)
+    os.remove(journal_path)
+    if prev_undo_dir and os.path.isdir(prev_undo_dir):
+        shutil.rmtree(prev_undo_dir, ignore_errors=True)
+
 mf = os.path.join(snap_dir, "manifest.json")
 if not os.path.isfile(mf):
     sys.stderr.write("RESTORE_MISSING_MANIFEST\n")
@@ -1313,7 +1514,7 @@ for p, src in base_map.items():
 for p, src in saved_map.items():
     to_write.append((p, src, "restore_candidate"))
 
-# Phase 1: Validate every source and pre-stage all temp files + undo backups
+# Phase 1: Validate every source and pre-stage all temp files + durable undo journal
 # BEFORE mutating a single official file.
 missing_sources = [
     f"{tag}:{p}:missing_source:{src}"
@@ -1324,25 +1525,31 @@ if missing_sources:
     sys.stderr.write("RESTORE_ERRORS:" + ";".join(missing_sources[:5]) + "\n")
     sys.exit(5)
 
-undo_dir = os.path.join(snap_dir, f"_tx_undo_{pid}")
+undo_dir = os.path.join(snap_root, f"_tx_undo_{pid}")
 staged_temps = []
 undo_records = {}
 errors = []
+all_targets = list(dict.fromkeys(to_remove + [p for p, _, _ in to_write]))
 
-def _cleanup_tx():
+def _cleanup_temps():
     for _, tmp, _ in staged_temps:
         if os.path.exists(tmp):
             try:
                 os.remove(tmp)
             except OSError:
                 pass
+
+def _cleanup_journal_and_undo():
+    if os.path.isfile(journal_path):
+        try:
+            os.remove(journal_path)
+        except OSError:
+            pass
     if os.path.isdir(undo_dir):
         shutil.rmtree(undo_dir, ignore_errors=True)
 
 try:
     os.makedirs(undo_dir, exist_ok=True)
-    # Record pre-transaction state for every official file that will be touched.
-    all_targets = list(dict.fromkeys(to_remove + [p for p, _, _ in to_write]))
     for idx, dst in enumerate(all_targets):
         if os.path.isfile(dst):
             bk = os.path.join(undo_dir, f"u_{idx}")
@@ -1350,30 +1557,64 @@ try:
             undo_records[dst] = bk
         else:
             undo_records[dst] = None
-    # Stage every replacement into a sibling temp file first.
     for idx, (dst, src, tag) in enumerate(to_write):
         parent = os.path.dirname(dst) or "/"
         os.makedirs(parent, exist_ok=True)
         tmp = f"{dst}.ple_tx_{pid}_{idx}"
         shutil.copy2(src, tmp)
         staged_temps.append((dst, tmp, tag))
+    # Persist WAL journal atomically BEFORE Phase 2 begins so crash recovery
+    # always has the complete undo manifest even under SIGKILL.
+    jtmp = f"{journal_path}.tmp_{pid}"
+    with open(jtmp, "w", encoding="utf-8") as jf:
+        json.dump(
+            {
+                "undo_dir": undo_dir,
+                "undo_records": undo_records,
+                "targets": all_targets,
+                "staged_temps": [tmp for _, tmp, _ in staged_temps],
+            },
+            jf,
+        )
+        jf.flush()
+        os.fsync(jf.fileno())
+    os.replace(jtmp, journal_path)
 except OSError as exc:
     errors.append(f"stage:{exc}")
-    _cleanup_tx()
+    _cleanup_temps()
+    _cleanup_journal_and_undo()
     sys.stderr.write("RESTORE_ERRORS:" + ";".join(errors[:5]) + "\n")
     sys.exit(5)
 
-# Phase 2: Commit transaction; roll back ALL committed paths on any error.
+# Phase 2: Shield SIGTERM/SIGINT during microsecond os.replace loop; roll back
+# ALL committed paths on any error/interrupt and PRESERVE undo_dir + journal if
+# rollback itself fails so subsequent recovery never loses backups!
+interrupted_sig = []
+prev_handlers = {}
+for sig_name in ("SIGTERM", "SIGINT"):
+    sig_obj = getattr(signal, sig_name, None)
+    if sig_obj is not None:
+        try:
+            prev_handlers[sig_obj] = signal.getsignal(sig_obj)
+            signal.signal(sig_obj, lambda s, _f: interrupted_sig.append(s))
+        except (ValueError, OSError):
+            pass
+
 committed = []
+rollback_errors = []
 try:
     for p in to_remove:
+        if interrupted_sig:
+            raise InterruptedError(f"signal:{interrupted_sig[0]}")
         if os.path.isfile(p):
             os.remove(p)
             committed.append(p)
     for dst, tmp, tag in staged_temps:
+        if interrupted_sig:
+            raise InterruptedError(f"signal:{interrupted_sig[0]}")
         os.replace(tmp, dst)
         committed.append(dst)
-except OSError as exc:
+except (OSError, InterruptedError, KeyboardInterrupt) as exc:
     errors.append(f"commit:{exc}")
     for dst in reversed(list(dict.fromkeys(committed))):
         bk = undo_records.get(dst)
@@ -1382,15 +1623,35 @@ except OSError as exc:
                 rtmp = f"{dst}.ple_undo_{pid}"
                 shutil.copy2(bk, rtmp)
                 os.replace(rtmp, dst)
-            elif os.path.isfile(dst):
+            elif bk is None and os.path.isfile(dst):
                 os.remove(dst)
         except OSError as rb_exc:
-            errors.append(f"rollback:{dst}:{rb_exc}")
-    _cleanup_tx()
-    sys.stderr.write("RESTORE_ERRORS:" + ";".join(errors[:5]) + "\n")
+            rollback_errors.append(f"rollback:{dst}:{rb_exc}")
+    _cleanup_temps()
+    if rollback_errors:
+        errors.extend(rollback_errors)
+        # Preserve journal_path AND undo_dir intact for subsequent recovery!
+        sys.stderr.write(
+            "RESTORE_ERRORS:" + ";".join(errors[:5])
+            + f" PENDING_TX_PRESERVED:{journal_path}\n"
+        )
+    else:
+        _cleanup_journal_and_undo()
+        sys.stderr.write("RESTORE_ERRORS:" + ";".join(errors[:5]) + "\n")
+    for sig_obj, h in prev_handlers.items():
+        try:
+            signal.signal(sig_obj, h)
+        except (ValueError, OSError):
+            pass
     sys.exit(5)
 
-_cleanup_tx()
+_cleanup_temps()
+_cleanup_journal_and_undo()
+for sig_obj, h in prev_handlers.items():
+    try:
+        signal.signal(sig_obj, h)
+    except (ValueError, OSError):
+        pass
 print(len(saved_map))
 """
 
@@ -1841,6 +2102,23 @@ async def prepare_repair_stage(
   cmd = _build_python_cmd(
       _PREPARE_STAGE_PY, src_workdir, stage_workdir, exclude_prefix
   )
+  try:
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
+    return res.get("exit_code") == 0 and not res.get("timed_out")
+  except (TimeoutError, taskbridge.TaskError, RuntimeError, ValueError):
+    return False
+
+
+async def recover_pending_publish(
+    session: taskbridge.Session,
+    timeout_sec: int = 30,
+    *,
+    deadline: float | None = None,
+) -> bool:
+  """Replays any pending crash-recovery journal in `SNAPSHOT_ROOT`."""
+  cmd = _build_python_cmd(_RECOVER_TX_PY, SNAPSHOT_ROOT)
   try:
     res = await _exec_with_deadline(
         session, cmd, max(5, int(timeout_sec)), deadline=deadline
@@ -2713,7 +2991,7 @@ class Agent:
               "tool": str(t.get("name", "")),
               "alias": name,
               "args": args,
-              "text": str(text)[:500],
+              "text": str(text),
           })
         if images:
           self._pending_images.extend(images)
@@ -2767,7 +3045,13 @@ class Agent:
       norm = posixpath.normpath(p_clean)
       if norm == stage or norm.startswith(stage + "/"):
         return norm
-      if wd != "/" and (
+      if norm == "/tmp" or norm.startswith("/tmp/"):
+        return norm
+      if wd == "/":
+        # Root workdir: remap official deliverable paths into stage/<rel>.
+        rel = norm.lstrip("/")
+        return posixpath.normpath(posixpath.join(stage, rel)) if rel else stage
+      if (
           norm == wd
           or norm.startswith(wd + "/")
           or norm.lower() == wd.lower()
@@ -2829,22 +3113,46 @@ class Agent:
     if self.staging_dir:
       stage = posixpath.normpath(self.staging_dir.replace("\\", "/"))
       wd = posixpath.normpath(self.session.workdir.replace("\\", "/"))
-      if wd != "/":
-        stripped_cmd = command.replace("\\", "/").replace(stage, "")
-        if wd in stripped_cmd:
+      stripped_cmd = command.replace("\\", "/").replace(stage, "")
+      if wd == "/":
+        # Root workdir: block referencing official deliverable roots outside stage.
+        official_roots = ("/app", "/workspace", "/output", "/filesystem")
+        hit_root = next(
+            (
+                r
+                for r in official_roots
+                if re.search(rf"(?:^|[\s'\"=:(]){re.escape(r)}(?:/|[\s'\";&|)]|$)", stripped_cmd)
+            ),
+            None,
+        )
+        if hit_root:
           if self.readonly:
             return (
                 f"error: staged audit must inspect candidate files inside"
                 f" {stage} (use relative paths or {stage}/...), never official"
-                f" {wd}"
+                f" {hit_root}"
             )
           safe_wd, reason_wd = gates.is_bash_readonly_safe(stripped_cmd)
           if not safe_wd:
             return (
                 f"error: isolated repair staging blocks mutating bash command"
-                f" targeting {wd} ({reason_wd}); use relative paths inside"
-                f" {stage}"
+                f" targeting {hit_root} ({reason_wd}); use relative paths"
+                f" inside {stage}"
             )
+      elif wd in stripped_cmd:
+        if self.readonly:
+          return (
+              f"error: staged audit must inspect candidate files inside"
+              f" {stage} (use relative paths or {stage}/...), never official"
+              f" {wd}"
+          )
+        safe_wd, reason_wd = gates.is_bash_readonly_safe(stripped_cmd)
+        if not safe_wd:
+          return (
+              f"error: isolated repair staging blocks mutating bash command"
+              f" targeting {wd} ({reason_wd}); use relative paths inside"
+              f" {stage}"
+          )
       exec_command = f"cd {shlex.quote(stage)} && {command}"
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     rem = self._remaining_sec(
@@ -3945,6 +4253,9 @@ async def solve(session: taskbridge.Session) -> str:
         and prev_expected is not None
         and not _is_session_cancelled(session)
     ):
+      await recover_pending_publish(
+          session, timeout_sec=15, deadline=publish_deadline
+      )
       check_prev = await scan_workspace_hashes(
           session, timeout_sec=15, deadline=publish_deadline
       )
