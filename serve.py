@@ -16,19 +16,19 @@
 
 """PLE Engineering Verifier Harness v3 (Worker + Independent Adversarial Auditor).
 
-Architectural upgrades in v3 (task-agnostic, fair-play compliant):
-1. True blind independent contract extraction BEFORE Worker runs (zero ledger
-   or deliverable leakage; workspace invariance verified).
+Architectural guarantees in v3:
+1. Pre-work blind independent contract extraction BEFORE Worker runs, parsed
+   into a validated `ContractSpec` (missing/trivial contracts stay UNKNOWN).
 2. Strict 3-state verification (`PASS / FAIL / UNKNOWN`) bound to full streaming
-   SHA-256 fingerprints of final on-disk deliverables + `final_message`, plus
-   host-side deterministic archive/JSON/CSV integrity checks.
-3. Monotone `loop.time()` hard phase deadlines across Contract, Worker,
-   Verifier, retries, tool calls, and compaction, with mandatory post-repair
-   re-verification and hash-verified snapshot rollback.
-4. Read-only Verifier & Contract enforcement: no write tools, fail-closed
-   read-only MCP filtering, and exact pre/post/publish hash verification.
-5. Physical-request `TokenBudget` reserve/settle admission (`admit()`) matching
-   the exact output cap sent to the provider, with dynamic verifier reserves.
+   SHA-256 fingerprints of final deliverables + `final_message` + baseline input
+   integrity, backed by host-side deliverable/archive/JSON/CSV verification.
+3. Full baseline preservation during rollback (original inputs are NEVER deleted
+   by repair rollback; exceptions and timeouts converge on unified rollback +
+   post-restore full-workspace hash verification under a hard publish deadline).
+4. Pre-execution read-only bash guard & fail-closed MCP filtering for auditor
+   and contract roles, plus explicit tracking of unavailable MCP servers.
+5. Physical-request `TokenBudget` reserve/settle admission that strictly
+   protects Verifier token reserves even during Worker closeout.
 """
 
 from __future__ import annotations
@@ -60,8 +60,8 @@ RESPONSES_ONLY = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions"
 )
 CACHE_MARK = "claude" in MODEL.lower()
-COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "450000"))
-MAX_TASK_TOKENS = int(os.environ.get("MAX_TASK_TOKENS", "22000000"))
+COMPACT_AT_TOKENS = int(os.environ.get("COMPACT_AT_TOKENS", "320000"))
+MAX_TASK_TOKENS = int(os.environ.get("MAX_TASK_TOKENS", "15000000"))
 VERIFIER_TOKEN_RESERVE_PCT = float(
     os.environ.get("VERIFIER_TOKEN_RESERVE_PCT", "0.20")
 )
@@ -80,12 +80,13 @@ VERIFY_RESERVE_PCT = float(os.environ.get("VERIFY_RESERVE_PCT", "0.24"))
 VERIFY_RESERVE_MIN_SEC = int(os.environ.get("VERIFY_RESERVE_MIN_SEC", "420"))
 VERIFY_RESERVE_MAX_SEC = int(os.environ.get("VERIFY_RESERVE_MAX_SEC", "1800"))
 REVIEW_RESERVE_SEC = int(os.environ.get("REVIEW_RESERVE_SEC", "240"))
-PUBLISH_RESERVE_SEC = int(os.environ.get("PUBLISH_RESERVE_SEC", "90"))
+PUBLISH_RESERVE_SEC = int(os.environ.get("PUBLISH_RESERVE_SEC", "120"))
 VERIFIER_MAX_STEP_SEC = int(os.environ.get("VERIFIER_MAX_STEP_SEC", "600"))
 CONTRACT_MAX_STEP_SEC = int(os.environ.get("CONTRACT_MAX_STEP_SEC", "240"))
 LEDGER_PATH = "/tmp/_ple_work/ledger.md"
 CONTRACT_PATH = "/tmp/_ple_verify/independent_contract.md"
 SNAPSHOT_ROOT = "/tmp/_ple_work/snapshots"
+BASELINE_TAG = "__baseline__"
 MAX_IMAGE_BYTES = 4 << 20
 MAX_IMAGES_PER_TURN = 4
 KEEP_RECENT_IMAGE_TURNS = 3
@@ -159,7 +160,7 @@ Execute this disciplined 4-Phase Engineering Workflow to achieve 100% hard-const
 PHASE 1 — EXHAUSTIVE RECONNAISSANCE & COMPLETE CONTRACT LEDGER:
 - Read the ENTIRE prompt and run a complete recursive file inventory (`find`) plus inspect ALL subfolders, appendices, drawing notes, amendments, addenda, spreadsheets, PDFs, CAD/DXF/IFC models, and ALL available MCP applications (emails, documents, spreadsheets, issue trackers, work-order systems) before designing or deciding anything. Never assume textbook defaults where a project file, drawing note, email, or amendment specifies an elevation, site factor, dimension, exclusion, or governing parameter.
 - For PDF drawings, plans, schematics, DXF/CAD sheets, or spatial layouts, render key views to PNG in `/tmp/_ple_work/` (using `pdftoppm`, `pymupdf`/`fitz`, `ezdxf`+`matplotlib`, or `cairosvg`) and inspect them visually with `view_image` — never guess drawing annotations, counts, boundaries, or spatial layouts from broken OCR text alone.
-- Keep ALL scratch scripts, helper files, and intermediate renders strictly inside `/tmp/_ple_work/` so deliverable directories stay spotless.
+- Keep ALL scratch scripts, helper files, and intermediate renders strictly inside `/tmp/_ple_work/` so deliverable directories stay spotless. Never overwrite or corrupt original read-only input files unless the task explicitly asks you to revise that exact file in place.
 - Maintain a complete working ledger at `/tmp/_ple_work/ledger.md` recording:
   1. Every required deliverable's EXACT path, filename, format, archive structure, and required schema/columns;
   2. Every HARD engineering constraint, governing site/code factor, boolean obligation, prohibition, exclusion, geometric boundary, and amendment — explicitly tag `(source_anchor, constraint_id, scope_objects_and_scenarios, limit_value, unit)`. Identify GLOBAL/SHARED clauses that govern EVERY scenario, circuit, bay, zone, or section so zero shared clauses are missed;
@@ -190,15 +191,16 @@ CRITICAL INDEPENDENCE RULES:
 1. You are running BEFORE any Worker begins. Inspect ONLY the original task prompt, raw input files/drawings/amendments, and read-only MCP state to build the authoritative governing engineering contract.
 2. NEVER create, modify, move, or delete any file outside `/tmp/_ple_verify/` and NEVER call mutating MCP actions.
 3. Write a concise, structured contract file to `/tmp/_ple_verify/independent_contract.md` (via bash inside `/tmp/_ple_verify/`) containing:
-   - Exact required deliverable paths, formats, archive members, and required schemas/columns;
+   - A fenced ```json block listing:
+     `{{"required_deliverables": [...], "archive_members": {{"archive.zip": [...]}}, "requires_mcp_actions": true/false}}`
    - Complete list of HARD engineering constraints, governing site/code factors, boolean obligations, exclusions, and GLOBAL/SHARED clauses (with exact source file/page/email anchors, applicable objects/scenarios, limits, and units);
    - Required calculations, full-scenario envelopes, spatial clearance/source-to-load reachability checks, register/takeoff reconciliation checks, and MCP world-app actions.
-4. Keep this phase fast and crisp: once `/tmp/_ple_verify/independent_contract.md` is written, finish immediately with a brief confirmation (no tool call)."""
+4. Keep this phase fast and crisp: once `/tmp/_ple_verify/independent_contract.md` is written and verified non-empty, finish immediately with a brief confirmation (no tool call)."""
 
 VERIFIER_SYSTEM = """You are an independent, adversarial Principal Engineering Auditor reviewing another engineer's deliverables inside an isolated Linux container with no internet access. Your tools are STRICTLY READ-ONLY: bash (read-only inspection and check scripts ONLY inside `/tmp/_ple_verify/`), read_file, and view_image.{mcp}
 
 STRICT AUDITOR RULES:
-1. NEVER modify, create, move, or delete any file outside `/tmp/_ple_verify/` and NEVER perform write/send/create/delete actions on MCP apps. Any mutation to deliverable files invalidates the entire audit!
+1. NEVER modify, create, move, or delete any file outside `/tmp/_ple_verify/` and NEVER perform write/send/create/delete actions on MCP apps. Any attempted mutation outside `/tmp/_ple_verify/` is blocked and invalidates the audit!
 2. Do NOT trust the engineer's claims, ledger, or summary without direct verification against the raw input files, your independent contract (`/tmp/_ple_verify/independent_contract.md`), the FINAL ON-DISK DELIVERABLE BYTES, and read-only MCP state.
 3. Audit ALL SIX GATES methodically from the final on-disk bytes:
    - GATE1_DELIVERABLES (Paths, Packaging & File Integrity): Verify every requested deliverable exists at the EXACT required path, is non-empty, opens cleanly with Python (`zipfile`, `openpyxl`, `python-docx`, `pypdf`/`fitz`, `ezdxf`, `ifcopenshell`, `json`/`csv`), has valid CRC/no duplicate or stray archive members, and matches required directory/member schemas.
@@ -207,7 +209,7 @@ STRICT AUDITOR RULES:
      a) Reconcile your independent contract (`/tmp/_ple_verify/independent_contract.md`) bidirectionally against the final deliverables (and any required compliance/constraint register): flag EVERY missing hard constraint, missing GLOBAL/SHARED clause across any scenario/circuit/item, wrong/stale row, unit mismatch, or unsubstantiated entry.
      b) Write an independent Python verification script in `/tmp/_ple_verify/` to recompute governing engineering values directly from raw inputs and FINAL deliverable bytes across ALL scenarios/cases — check loads, safety factors, voltage drops, ampacities, settlements, schedules, AND for any spatial/routing task verify BOTH true physical envelope clearances (zero hard clashes) AND physical source-anchor connection + end-to-end source-to-load reachability.
    - GATE4_COMPLETENESS_SCOPE (Rubric Completeness & Crisp Dispositions — O'): Check every explicit prompt question, edge case, stakeholder request, and scope boundary (what IS in scope vs. ruled out). Flag missing items or vague hedging.
-   - GATE5_MCP_STATE (Read-Only MCP Verification): If the task exposes MCP apps, inspect (read-only) whether required emails/replies, tracker closures, work packages, or updates were actually executed and match the engineering results. ONLY if the task exposes zero MCP servers, mark `GATE5_MCP_STATE: N/A | no MCP servers for this task`.
+   - GATE5_MCP_STATE (Read-Only MCP Verification): If the task configures MCP apps, inspect (read-only) whether required emails/replies, tracker closures, work packages, or updates were actually executed and match the engineering results. ONLY if the task configures zero MCP servers, mark `GATE5_MCP_STATE: N/A | no MCP servers configured`.
    - GATE6_CLEANLINESS_SUMMARY (Workspace Cleanliness & Final Summary Accuracy): Confirm zero stray scratch files pollute deliverable directories, and confirm the engineer's draft final summary accurately matches the FINAL on-disk deliverable numbers, paths, dispositions, and citations.
 
 STRICT OUTPUT FORMAT (REQUIRED — PARSED BY MACHINE):
@@ -626,6 +628,8 @@ class MCPRegistry:
 
   def __init__(self, session: taskbridge.Session):
     self.session = session
+    self.configured_servers: int = len(getattr(session, "mcp_servers", []) or [])
+    self.failed_servers: list[str] = []
     self.tools_map: dict[str, tuple[MCPServer, dict[str, Any]]] = {}
     self.readonly_names: frozenset[str] = frozenset()
     self.direct_functions: list[dict[str, Any]] = []
@@ -634,6 +638,12 @@ class MCPRegistry:
     self.readonly_prompt_section = ""
     self.uses_catalog = False
     self.readonly_uses_catalog = False
+    env_allow = os.environ.get("VERIFIER_ALLOWED_MCP_TOOLS", "").strip()
+    self._explicit_allowlist: frozenset[str] | None = (
+        frozenset(x.strip() for x in env_allow.split(",") if x.strip())
+        if env_allow
+        else None
+    )
 
   def _build_function_def(self, name: str, t: dict[str, Any]) -> dict[str, Any]:
     return {
@@ -681,7 +691,13 @@ class MCPRegistry:
         (name, srv, t)
         for name, (srv, t) in self.tools_map.items()
         if gates.is_mcp_tool_readonly(
-            t.get("name") or name, str(t.get("description") or "")
+            t.get("name") or name,
+            str(t.get("description") or ""),
+            allowlist=self._explicit_allowlist,
+        )
+        or (
+            self._explicit_allowlist is not None
+            and name in self._explicit_allowlist
         )
     ]
     self.readonly_names = frozenset(name for name, _, _ in ro_items)
@@ -711,11 +727,14 @@ class MCPRegistry:
 
   async def connect(self) -> None:
     """Connects to all MCP servers exposed by the task container."""
+    self.configured_servers = len(getattr(self.session, "mcp_servers", []) or [])
+    self.failed_servers = []
     for spec in self.session.mcp_servers:
       server = MCPServer(self.session, spec)
       try:
         await server.start()
       except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        self.failed_servers.append(server.name)
         await self.session.log(f"MCP server {server.name} unavailable: {exc}")
         continue
       for t in server.tools:
@@ -725,9 +744,11 @@ class MCPRegistry:
           f"MCP server {server.name}: {len(server.tools)} tools"
       )
     self._rebuild_views()
-    if self.tools_map:
+    if self.configured_servers:
       await self.session.log(
-          f"MCP tools total={len(self.tools_map)},"
+          f"MCP servers configured={self.configured_servers},"
+          f" failed={len(self.failed_servers)},"
+          f" tools={len(self.tools_map)},"
           f" verifier_readonly={len(self.readonly_names)}"
       )
 
@@ -944,10 +965,16 @@ class SnapshotResult:
 
 
 _SNAPSHOT_MARKER = "__PLE_SNAP_JSON__:"
+_SNAPSHOT_FILE_MARKER = "__PLE_SNAP_FILE__:"
+_HOST_CHECK_MARKER = "__PLE_HOST_CHECK__:"
+_SNAP_INLINE_MAX_BYTES = 56_000
+_SNAP_CHUNK_BYTES = 48_000
 
 _SNAPSHOT_PY = r"""
 import base64, hashlib, json, os, sys
 roots = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+spill_path = base64.b64decode(sys.argv[2]).decode("utf-8")
+inline_cap = int(sys.argv[3])
 skip_dirs = {
     ".git", "node_modules", "__pycache__", ".venv", "venv", ".cache",
     ".pytest_cache", ".mypy_cache", "lost+found"
@@ -981,7 +1008,31 @@ for root in seen_roots:
 if errors:
     sys.stderr.write("SNAPSHOT_READ_ERRORS:" + ";".join(errors[:5]) + "\n")
     sys.exit(3)
-print("__PLE_SNAP_JSON__:" + json.dumps(out, sort_keys=True))
+payload = json.dumps(out, sort_keys=True).encode("utf-8")
+if len(payload) <= inline_cap:
+    print("__PLE_SNAP_JSON__:" + payload.decode("utf-8"))
+else:
+    os.makedirs(os.path.dirname(spill_path) or "/tmp", exist_ok=True)
+    with open(spill_path, "wb") as f:
+        f.write(payload)
+    meta = {
+        "path": spill_path,
+        "bytes": len(payload),
+        "count": len(out),
+        "sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    print("__PLE_SNAP_FILE__:" + json.dumps(meta, sort_keys=True))
+"""
+
+_READ_CHUNK_PY = r"""
+import base64, sys
+path = base64.b64decode(sys.argv[1]).decode("utf-8")
+offset = int(sys.argv[2])
+length = int(sys.argv[3])
+with open(path, "rb") as f:
+    f.seek(offset)
+    data = f.read(length)
+print("__PLE_CHUNK__:" + base64.b64encode(data).decode("ascii"))
 """
 
 _BACKUP_PY = r"""
@@ -1012,37 +1063,59 @@ print(len(saved))
 _RESTORE_PY = r"""
 import base64, json, os, shutil, sys
 snap_dir = base64.b64decode(sys.argv[1]).decode("utf-8")
-current_paths = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+base_dir = base64.b64decode(sys.argv[2]).decode("utf-8")
+current_paths = json.loads(base64.b64decode(sys.argv[3]).decode("utf-8"))
 mf = os.path.join(snap_dir, "manifest.json")
 if not os.path.isfile(mf):
     sys.stderr.write("RESTORE_MISSING_MANIFEST\n")
     sys.exit(2)
 with open(mf, "r", encoding="utf-8") as f:
     saved = json.load(f)
-keep = {p for p, _ in saved}
+saved_map = {p: src for p, src in saved}
+
+base_map = {}
+bmf = os.path.join(base_dir, "manifest.json")
+if os.path.isfile(bmf):
+    with open(bmf, "r", encoding="utf-8") as f:
+        base_map = {p: src for p, src in json.load(f)}
+
 errors = []
+# 1. Delete ONLY files newly created outside both candidate and original baseline.
 for p in current_paths:
-    if p not in keep and os.path.isfile(p):
+    if p not in saved_map and p not in base_map and os.path.isfile(p):
         try:
             os.remove(p)
         except OSError as exc:
             errors.append(f"remove:{p}:{exc}")
-for p, src in saved:
+
+# 2. Restore EVERY original baseline file not intentionally superseded by candidate.
+for p, src in base_map.items():
+    if p not in saved_map:
+        try:
+            os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
+            shutil.copy2(src, p)
+        except OSError as exc:
+            errors.append(f"restore_baseline:{p}:{exc}")
+
+# 3. Restore EVERY candidate deliverable file.
+for p, src in saved_map.items():
     try:
         os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
         shutil.copy2(src, p)
     except OSError as exc:
-        errors.append(f"restore:{p}:{exc}")
+        errors.append(f"restore_candidate:{p}:{exc}")
+
 if errors:
     sys.stderr.write("RESTORE_ERRORS:" + ";".join(errors[:5]) + "\n")
     sys.exit(5)
-print(len(saved))
+print(len(saved_map))
 """
 
 _HOST_INTEGRITY_PY = r"""
-import base64, csv, io, json, os, pathlib, sys, zipfile
+import base64, csv, json, os, pathlib, sys, zipfile
 from collections import Counter
 paths = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+arch_reqs = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 issues = []
 for p in paths:
     if not os.path.isfile(p):
@@ -1053,6 +1126,8 @@ for p in paths:
         issues.append(f"empty_file:{p}")
         continue
     ext = os.path.splitext(p)[1].lower()
+    base_name = os.path.basename(p).lower()
+    norm_p = p.replace("\\", "/").lower()
     try:
         if ext in (".zip", ".xlsx", ".docx", ".pptx"):
             with zipfile.ZipFile(p, "r") as z:
@@ -1060,12 +1135,39 @@ for p in paths:
                 if bad:
                     issues.append(f"crc:{p}:{bad}")
                 info = z.infolist()
+                file_members = [i.filename for i in info if not i.is_dir()]
+                if not file_members:
+                    issues.append(f"empty_zip:{p}")
                 counts = Counter(i.filename for i in info)
                 for name, n in counts.items():
                     pp = pathlib.PurePosixPath(name)
                     if n != 1 or pp.is_absolute() or ".." in pp.parts or "\\" in name:
                         issues.append(f"ambiguous_zip_member:{p}:{name}")
                         break
+                # Verify contract-required members for matching archive names.
+                member_set_lower = {m.lower() for m in file_members}
+                member_bases = {pathlib.PurePosixPath(m).name.lower() for m in file_members}
+                for req_arch, req_members in arch_reqs.items():
+                    ra = req_arch.replace("\\", "/").lower()
+                    if base_name == ra or norm_p.endswith("/" + ra) or norm_p == ra:
+                        for rm in req_members:
+                            rml = rm.replace("\\", "/").lower()
+                            if rml not in member_set_lower and pathlib.PurePosixPath(rml).name not in member_bases:
+                                issues.append(f"missing_zip_member:{p}:{rm}")
+                            else:
+                                # Check matched member is non-blank (and valid JSON/CSV).
+                                for m in file_members:
+                                    if m.lower() == rml or pathlib.PurePosixPath(m).name.lower() == pathlib.PurePosixPath(rml).name:
+                                        raw = z.read(m)
+                                        if not raw.strip():
+                                            issues.append(f"blank_zip_member:{p}:{m}")
+                                        elif m.lower().endswith(".json"):
+                                            json.loads(raw.decode("utf-8-sig"))
+                                        elif m.lower().endswith(".csv"):
+                                            rows = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
+                                            if len(rows) < 2:
+                                                issues.append(f"empty_zip_csv:{p}:{m}")
+                                        break
         elif ext == ".json":
             with open(p, "r", encoding="utf-8-sig") as f:
                 def _u(pairs):
@@ -1105,29 +1207,120 @@ def _build_python_cmd(script: str, *args: str) -> str:
   return " ".join(parts)
 
 
+def _extract_marked_payload(
+    res: dict[str, Any], marker: str
+) -> tuple[str | None, str]:
+  """Shared strict parser for marked command outputs (rejects truncation)."""
+  if res.get("timed_out"):
+    return None, "cmd_timed_out"
+  if res.get("truncated"):
+    return None, "cmd_output_truncated"
+  if res.get("exit_code") != 0:
+    return None, f"exit_{res.get('exit_code')}:{(res.get('output') or '')[:200]}"
+  raw = res.get("output") or ""
+  idx = raw.rfind(marker)
+  if idx < 0:
+    return None, f"missing_marker:{marker}"
+  return raw[idx + len(marker) :].strip(), ""
+
+
+async def _read_spilled_manifest(
+    session: taskbridge.Session,
+    meta: dict[str, Any],
+    timeout_sec: int,
+) -> tuple[bytes | None, str]:
+  """Reads a spilled JSON manifest in 48 KB base64 chunks and verifies SHA-256."""
+  path = str(meta.get("path") or "")
+  total_bytes = int(meta.get("bytes") or 0)
+  expected_sha = str(meta.get("sha256") or "")
+  if not path or total_bytes <= 0 or not expected_sha:
+    return None, "invalid_spill_meta"
+  chunks: list[bytes] = []
+  offset = 0
+  while offset < total_bytes:
+    cmd = (
+        f"python3 -c {shlex.quote(_READ_CHUNK_PY)} "
+        f"{base64.b64encode(path.encode('utf-8')).decode('ascii')} "
+        f"{offset} {_SNAP_CHUNK_BYTES}"
+    )
+    try:
+      res = await session.exec(cmd, max(5, int(timeout_sec)))
+    except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+      return None, f"chunk_exec_error:{exc}"
+    b64_payload, err = _extract_marked_payload(res, "__PLE_CHUNK__:")
+    if err or b64_payload is None:
+      return None, f"chunk_read_error:{err}"
+    try:
+      part = base64.b64decode(b64_payload)
+    except ValueError as exc:
+      return None, f"chunk_b64_error:{exc}"
+    if not part:
+      break
+    chunks.append(part)
+    offset += len(part)
+  full = b"".join(chunks)
+  if len(full) != total_bytes:
+    return None, f"spill_size_mismatch:{len(full)}!={total_bytes}"
+  if hashlib.sha256(full).hexdigest() != expected_sha:
+    return None, "spill_sha_mismatch"
+  return full, ""
+
+
 async def scan_workspace_hashes(
     session: taskbridge.Session, timeout_sec: int = 45
 ) -> SnapshotResult:
-  """Full streaming SHA-256 scan of deliverable roots; distinguishes errors."""
+  """Full streaming SHA-256 scan with chunked spill support & truncation guard."""
   roots_json = json.dumps(_deliverable_roots(session))
-  cmd = _build_python_cmd(_SNAPSHOT_PY, roots_json)
+  spill_path = posixpath.join(SNAPSHOT_ROOT, "_snap_manifest.json")
+  cmd = (
+      f"python3 -c {shlex.quote(_SNAPSHOT_PY)} "
+      f"{base64.b64encode(roots_json.encode('utf-8')).decode('ascii')} "
+      f"{base64.b64encode(spill_path.encode('utf-8')).decode('ascii')} "
+      f"{_SNAP_INLINE_MAX_BYTES}"
+  )
   try:
     res = await session.exec(cmd, max(5, int(timeout_sec)))
   except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
     return SnapshotResult(False, {}, f"exec_error:{exc}")
+
   if res.get("timed_out"):
     return SnapshotResult(False, {}, "snapshot_timed_out")
+  if res.get("truncated"):
+    return SnapshotResult(False, {}, "snapshot_output_truncated")
   if res.get("exit_code") != 0:
     return SnapshotResult(
         False,
         {},
         f"exit_{res.get('exit_code')}:{(res.get('output') or '')[:200]}",
     )
+
   raw = res.get("output") or ""
-  idx = raw.rfind(_SNAPSHOT_MARKER)
-  if idx < 0:
-    return SnapshotResult(False, {}, "missing_snapshot_marker")
-  payload = raw[idx + len(_SNAPSHOT_MARKER) :].strip()
+  if _SNAPSHOT_FILE_MARKER in raw:
+    meta_str, err = _extract_marked_payload(res, _SNAPSHOT_FILE_MARKER)
+    if err or meta_str is None:
+      return SnapshotResult(False, {}, err)
+    try:
+      meta = json.loads(meta_str)
+    except ValueError as exc:
+      return SnapshotResult(False, {}, f"spill_meta_json_error:{exc}")
+    data_bytes, err = await _read_spilled_manifest(session, meta, timeout_sec)
+    if err or data_bytes is None:
+      return SnapshotResult(False, {}, err)
+    try:
+      parsed = json.loads(data_bytes.decode("utf-8"))
+    except ValueError as exc:
+      return SnapshotResult(False, {}, f"spill_json_error:{exc}")
+    if not isinstance(parsed, dict) or len(parsed) != int(
+        meta.get("count", -1)
+    ):
+      return SnapshotResult(False, {}, "spill_count_mismatch")
+    return SnapshotResult(
+        True, {str(k): str(v) for k, v in parsed.items()}, ""
+    )
+
+  payload, err = _extract_marked_payload(res, _SNAPSHOT_MARKER)
+  if err or payload is None:
+    return SnapshotResult(False, {}, err)
   try:
     parsed = json.loads(payload)
     if not isinstance(parsed, dict):
@@ -1163,7 +1356,7 @@ async def backup_deliverables(
     tag: str,
     timeout_sec: int = 45,
 ) -> bool:
-  """Copies current on-disk deliverable files into `/tmp/_ple_work/snapshots/<tag>`."""
+  """Copies specified on-disk files into `/tmp/_ple_work/snapshots/<tag>`."""
   snap_dir = posixpath.join(SNAPSHOT_ROOT, re.sub(r"[^A-Za-z0-9_.-]", "_", tag))
   paths_json = json.dumps(sorted(deliverables.keys()))
   cmd = _build_python_cmd(_BACKUP_PY, snap_dir, paths_json)
@@ -1177,13 +1370,22 @@ async def backup_deliverables(
 async def restore_deliverables(
     session: taskbridge.Session,
     tag: str,
-    current_deliverables: dict[str, str],
+    current_full_files: dict[str, str],
+    *,
+    baseline_tag: str = BASELINE_TAG,
     timeout_sec: int = 45,
 ) -> bool:
-  """Restores deliverable files from a backed-up snapshot tag (strict errors)."""
+  """Restores candidate deliverables AND original baseline inputs cleanly.
+
+  Never deletes original baseline input files; only deletes newly created
+  repair-stage stray files not in candidate or baseline.
+  """
   snap_dir = posixpath.join(SNAPSHOT_ROOT, re.sub(r"[^A-Za-z0-9_.-]", "_", tag))
-  cur_json = json.dumps(sorted(current_deliverables.keys()))
-  cmd = _build_python_cmd(_RESTORE_PY, snap_dir, cur_json)
+  base_dir = posixpath.join(
+      SNAPSHOT_ROOT, re.sub(r"[^A-Za-z0-9_.-]", "_", baseline_tag)
+  )
+  cur_json = json.dumps(sorted(current_full_files.keys()))
+  cmd = _build_python_cmd(_RESTORE_PY, snap_dir, base_dir, cur_json)
   try:
     res = await session.exec(cmd, max(5, int(timeout_sec)))
     return res.get("exit_code") == 0 and not res.get("timed_out")
@@ -1194,32 +1396,41 @@ async def restore_deliverables(
 async def host_check_deliverables(
     session: taskbridge.Session,
     deliverables: dict[str, str],
+    *,
+    contract_spec: gates.ContractSpec | None = None,
     timeout_sec: int = 45,
 ) -> tuple[bool, list[str]]:
-  """Host-side deterministic structural check on final on-disk deliverables."""
+  """Host-side deterministic structural & contract deliverable check."""
+  issues: list[str] = []
+  if contract_spec is not None and contract_spec.required_files:
+    issues.extend(
+        gates.reconcile_required_deliverables(
+            contract_spec.required_files, deliverables
+        )
+    )
   if not deliverables:
-    return True, []
+    return True, issues
+
   paths_json = json.dumps(sorted(deliverables.keys()))
-  cmd = _build_python_cmd(_HOST_INTEGRITY_PY, paths_json)
+  arch_reqs = (
+      {k: list(v) for k, v in contract_spec.archive_members}
+      if contract_spec is not None
+      else {}
+  )
+  cmd = _build_python_cmd(_HOST_INTEGRITY_PY, paths_json, json.dumps(arch_reqs))
   try:
     res = await session.exec(cmd, max(5, int(timeout_sec)))
   except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
     return False, [f"host_check_exec_error:{exc}"]
-  if res.get("timed_out") or res.get("exit_code") != 0:
-    return False, [
-        f"host_check_failed:exit={res.get('exit_code')}:"
-        f"{(res.get('output') or '')[:200]}"
-    ]
-  raw = res.get("output") or ""
-  marker = "__PLE_HOST_CHECK__:"
-  idx = raw.rfind(marker)
-  if idx < 0:
-    return False, ["host_check_missing_marker"]
+  payload, err = _extract_marked_payload(res, _HOST_CHECK_MARKER)
+  if err or payload is None:
+    return False, [f"host_check_failed:{err}"]
   try:
-    issues = json.loads(raw[idx + len(marker) :].strip())
-    if not isinstance(issues, list):
+    parsed = json.loads(payload)
+    if not isinstance(parsed, list):
       return False, ["host_check_bad_json"]
-    return True, [str(x) for x in issues]
+    issues.extend(str(x) for x in parsed)
+    return True, issues
   except ValueError as exc:
     return False, [f"host_check_json_error:{exc}"]
 
@@ -1353,10 +1564,11 @@ class Agent:
         await self.session.log(
             f"[{self.role}] token budget cap reached ({self.budget.summary()})"
         )
+        # Never bypass Verifier reserve during Worker closeout!
         return await self.finish(
             "Token budget for this phase is reached.",
             step_deadline=step_deadline_epoch,
-            bypass_role_reserve=True,
+            bypass_role_reserve=False,
         )
       except OutOfTime:
         return await self.finish(
@@ -1501,7 +1713,7 @@ class Agent:
       step_deadline: float | None = None,
       bypass_role_reserve: bool = False,
   ) -> str:
-    """Prompts the model for a final answer without tools when budget is up."""
+    """Prompts for a final answer without tools; never consumes audit reserve."""
     if self.role == "verifier":
       prompt = (
           f"{why} Stop calling tools now and output the 6 GATE lines plus your"
@@ -1532,13 +1744,15 @@ class Agent:
       finish_deadline = min(
           finish_deadline, max(loop.time() + 5.0, step_deadline)
       )
+    # Worker closeout NEVER bypasses the Verifier token reserve.
+    allow_bypass = bypass_role_reserve and self.role != "worker"
     try:
       reply = await self.complete(
           tool_choice="none",
           reserve=5.0,
           head="",
           step_deadline=finish_deadline,
-          bypass_role_reserve=bypass_role_reserve,
+          bypass_role_reserve=allow_bypass,
       )
       text = visible(reply.text)
     except (CutOff, openai.OpenAIError, OutOfTime, OutOfBudget):
@@ -1759,7 +1973,6 @@ class Agent:
       raise CutOff()
     budget_sec = None if rem is None else max(1.0, rem)
 
-    # Admit against the EXACT output cap that will be sent to the provider.
     est_in = max(
         self.estimate_prompt_tokens(messages),
         self.prompt_tokens if messages is self.messages else 0,
@@ -1829,7 +2042,6 @@ class Agent:
       raise CutOff() from None
     except openai.APIError as exc:
       if not settled:
-        # Provider rejected or aborted request; settle conservative usage.
         status_code = getattr(exc, "status_code", None)
         if status_code == 400:
           self.budget.settle(self.role, held, 0, 0, 0)
@@ -2029,6 +2241,14 @@ class Agent:
       *,
       step_deadline: float | None = None,
   ) -> str:
+    # Pre-execution read-only write guard for auditor & contract roles.
+    if self.readonly:
+      safe, reason = gates.is_bash_readonly_safe(command)
+      if not safe:
+        return (
+            f"error: {self.role} is read-only; blocked mutating bash command"
+            f" ({reason}). Only /tmp/_ple_verify/ may be written."
+        )
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     rem = self._remaining_sec(
         reserve=min(self.finish_margin, 30.0), step_deadline=step_deadline
@@ -2078,7 +2298,6 @@ class Agent:
       limit: int | None = None,
   ) -> str:
     resolved = self.path(path)
-    # Blind contract extractor must never read Worker's ledger.
     if self.role == "contract" and resolved == LEDGER_PATH:
       return "error: contract extractor cannot read Worker ledger"
     data = await self.session.read_file(resolved)
@@ -2218,7 +2437,6 @@ class Agent:
       return bool(cuts)
     if notes.finish == "length":
       text += "\n[the notes were cut off at the output limit]"
-    # Only inject Worker's ledger for the worker role (never contract/verifier).
     ledger = await self.read_ledger_text() if self.role == "worker" else ""
     ledger_block = (
         f"\n\n=== PERSISTENT LEDGER ({LEDGER_PATH}) ===\n{ledger}"
@@ -2308,20 +2526,17 @@ async def solve(session: taskbridge.Session) -> str:
 
   registry = MCPRegistry(session)
   await registry.connect()
-  mcp_applicable = bool(registry.tools_map)
-  allow_na_gates = (
-      frozenset() if mcp_applicable else frozenset({"GATE5_MCP_STATE"})
-  )
+  mcp_configured = registry.configured_servers > 0
+  mcp_unavailable = bool(registry.failed_servers)
 
   verify_enabled = MAX_REPAIR_ROUNDS >= 0 and (
       total_time is None or total_time >= VERIFY_MIN_TOTAL_SEC
   )
 
-  # Scale phase reserves proportionally so 1200s tasks still fit Audit + Repair.
   eff_publish_reserve = (
       float(PUBLISH_RESERVE_SEC)
       if total_time is None
-      else min(float(PUBLISH_RESERVE_SEC), max(45.0, total_time * 0.05))
+      else min(float(PUBLISH_RESERVE_SEC), max(60.0, total_time * 0.08))
   )
   eff_review_reserve = (
       float(REVIEW_RESERVE_SEC)
@@ -2345,16 +2560,26 @@ async def solve(session: taskbridge.Session) -> str:
       )
   )
 
-  # Phase 0: Pre-work workspace baseline scan.
+  # Phase 0: Baseline workspace scan + full backup of original baseline inputs.
   pre_contract_snap = await scan_workspace_hashes(session)
   if not pre_contract_snap.ok:
     await session.log(
         f"[v3] WARNING: baseline workspace scan failed ({pre_contract_snap.error})"
     )
+  baseline_backup_ok = False
+  if pre_contract_snap.ok:
+    baseline_backup_ok = await backup_deliverables(
+        session, pre_contract_snap.files, BASELINE_TAG
+    )
+    if not baseline_backup_ok:
+      await session.log(
+          "[v3] WARNING: baseline backup failed; repair rollback will be"
+          " restricted"
+      )
 
-  # Phase A: True blind contract extraction BEFORE Worker ever runs!
+  # Phase A: True blind contract extraction BEFORE Worker ever runs.
   contract_text = ""
-  contract_fingerprint = ""
+  contract_spec = gates.ContractSpec(valid=False, fingerprint="", reason="not_run")
   if verify_enabled and pre_contract_snap.ok:
     contract_deadline = loop.time() + eff_contract_budget
     if task_deadline is not None:
@@ -2377,37 +2602,51 @@ async def solve(session: taskbridge.Session) -> str:
           f" (budget {int(contract_deadline - loop.time())}s;"
           f" max_repairs={MAX_REPAIR_ROUNDS})"
       )
+      timed_out_contract = False
       try:
         async with asyncio.timeout_at(contract_deadline):
-          contract_summary = await extractor.run_until_answer(
+          await extractor.run_until_answer(
               stop_reserve=eff_publish_reserve + eff_review_reserve,
               step_deadline_epoch=contract_deadline,
           )
-      except TimeoutError:
-        contract_summary = ""
-      try:
-        raw_contract = await session.read_file(CONTRACT_PATH)
-        contract_text = raw_contract.decode("utf-8", "replace").strip()
-      except (taskbridge.TaskError, ValueError, RuntimeError):
-        contract_text = contract_summary.strip()
+      except (TimeoutError, Exception):
+        timed_out_contract = True
+
+      # Strict: ONLY read CONTRACT_PATH on disk; NEVER treat short confirmation
+      # messages like "Contract saved." as a valid independent contract!
+      if not timed_out_contract:
+        try:
+          raw_contract = await session.read_file(CONTRACT_PATH)
+          contract_text = raw_contract.decode("utf-8", "replace").strip()
+        except (taskbridge.TaskError, ValueError, RuntimeError):
+          contract_text = ""
 
       post_contract_snap = await scan_workspace_hashes(session)
-      if not post_contract_snap.ok or post_contract_snap.files != pre_contract_snap.files:
+      if (
+          not post_contract_snap.ok
+          or post_contract_snap.files != pre_contract_snap.files
+      ):
         await session.log(
             "[v3] WARNING: workspace changed during blind contract extraction;"
-            " contract_fingerprint cleared (UNKNOWN)"
+            " contract invalidated (UNKNOWN)"
         )
         contract_text = ""
-      elif contract_text:
-        contract_fingerprint = hashlib.sha256(
-            contract_text.encode("utf-8")
-        ).hexdigest()
+      else:
+        contract_spec = gates.parse_contract_spec(
+            contract_text, session.instruction
+        )
       await session.log(
-          f"[v3] pre-work contract fp={contract_fingerprint[:12] or 'NONE'}"
-          f" ({len(contract_text)} chars); {budget.summary()}"
+          f"[v3] pre-work contract fp={contract_spec.fingerprint[:12] or 'NONE'}"
+          f" (valid={contract_spec.valid}, reason={contract_spec.reason},"
+          f" req_files={len(contract_spec.required_files)},"
+          f" {len(contract_text)} chars); {budget.summary()}"
       )
 
   baseline_hashes = pre_contract_snap.files if pre_contract_snap.ok else {}
+  mcp_applicable = mcp_configured or contract_spec.requires_mcp
+  allow_na_gates = (
+      frozenset() if mcp_applicable else frozenset({"GATE5_MCP_STATE"})
+  )
 
   # Phase B: Initial Worker execution under hard monotone deadline.
   worker_deadline = (
@@ -2427,7 +2666,10 @@ async def solve(session: taskbridge.Session) -> str:
         )
     else:
       summary = await worker.run_until_answer()
-  except TimeoutError:
+  except (TimeoutError, Exception) as exc:
+    await session.log(
+        f"[v3] initial worker stopped early ({type(exc).__name__}: {str(exc)[:200]})"
+    )
     summary = session.final_message
   summary = summary or session.final_message
 
@@ -2452,19 +2694,25 @@ async def solve(session: taskbridge.Session) -> str:
     return summary
 
   # Snapshot initial deliverables on disk and back them up by fingerprint.
-  initial_snap = await snapshot_deliverables(
-      session, baseline_hashes, worker.touched_paths
-  )
-  if not initial_snap.ok:
+  initial_full_snap = await scan_workspace_hashes(session)
+  if not initial_full_snap.ok:
     await session.log(
-        f"[v3] initial deliverable snapshot failed ({initial_snap.error});"
+        f"[v3] initial deliverable snapshot failed ({initial_full_snap.error});"
         f" returning uncertified summary; {budget.summary()}"
     )
     return summary
+  initial_changed = {
+      p: h
+      for p, h in initial_full_snap.files.items()
+      if baseline_hashes.get(p) != h
+  }
+  for p in worker.touched_paths:
+    if p in initial_full_snap.files and p not in initial_changed:
+      initial_changed[p] = initial_full_snap.files[p]
 
-  initial_candidate = gates.Candidate.from_manifest(initial_snap.files, summary)
+  initial_candidate = gates.Candidate.from_manifest(initial_changed, summary)
   initial_backup_ok = await backup_deliverables(
-      session, initial_snap.files, initial_candidate.fingerprint()[:16]
+      session, initial_changed, initial_candidate.fingerprint()[:16]
   )
   if not initial_backup_ok:
     await session.log(
@@ -2474,9 +2722,9 @@ async def solve(session: taskbridge.Session) -> str:
 
   # Disable live final_message overwrite during repairs; publish atomically.
   worker.record_final = False
-  state = {
+  state: dict[str, Any] = {
       "round": 0,
-      "disk_files": dict(initial_snap.files),
+      "full_by_fp": {initial_candidate.fingerprint(): dict(initial_full_snap.files)},
       "backed_up_fps": (
           {initial_candidate.fingerprint()} if initial_backup_ok else set()
       ),
@@ -2487,28 +2735,29 @@ async def solve(session: taskbridge.Session) -> str:
   ) -> gates.Receipt:
     state["round"] += 1
     rno = state["round"]
+    expected_full = state["full_by_fp"].get(candidate.fingerprint())
     try:
-      pre_snap = await snapshot_deliverables(
-          session, baseline_hashes, worker.touched_paths
-      )
-      if not pre_snap.ok or sorted(pre_snap.files.items()) != list(
-          candidate.file_hashes
+      pre_full = await scan_workspace_hashes(session)
+      if (
+          not pre_full.ok
+          or expected_full is None
+          or pre_full.files != expected_full
       ):
         await session.log(
-            f"[v3] pre-audit disk mismatch or scan error ({pre_snap.error});"
-            " returning UNKNOWN receipt"
+            f"[v3] pre-audit full-workspace mismatch or scan error"
+            f" ({pre_full.error}); returning UNKNOWN receipt"
         )
         return gates.Receipt(
             candidate_fingerprint="PRE_AUDIT_MISMATCH",
-            contract_fingerprint=contract_fingerprint,
+            contract_fingerprint=contract_spec.fingerprint,
             checks={},
             raw_verdict_text="",
             top_verdict=gates.Verdict.UNKNOWN,
         )
 
-      # Host-side deterministic structural integrity check on final bytes.
+      # Host-side deterministic deliverable, archive, JSON, CSV check.
       host_ok, host_issues = await host_check_deliverables(
-          session, pre_snap.files
+          session, dict(candidate.file_hashes), contract_spec=contract_spec
       )
       if not host_ok:
         await session.log(
@@ -2516,7 +2765,7 @@ async def solve(session: taskbridge.Session) -> str:
         )
         return gates.Receipt(
             candidate_fingerprint="HOST_CHECK_ERROR",
-            contract_fingerprint=contract_fingerprint,
+            contract_fingerprint=contract_spec.fingerprint,
             checks={},
             raw_verdict_text="\n".join(host_issues),
             top_verdict=gates.Verdict.UNKNOWN,
@@ -2528,19 +2777,29 @@ async def solve(session: taskbridge.Session) -> str:
       ledger_preview = await worker.read_ledger_text()
       contract_excerpt = (
           contract_text[:18_000]
-          if contract_text
-          else "(MISSING independent contract — mark unverified gates UNKNOWN)"
+          if contract_spec.valid
+          else "(MISSING/INVALID independent contract — mark unverified gates UNKNOWN)"
       )
       host_note = (
-          "PASS (all modified deliverables non-empty, valid ZIP/JSON/CSV)"
+          "PASS (required deliverables & mechanical archive/JSON/CSV checks passed)"
           if not host_issues
           else "FAIL: " + "; ".join(host_issues[:20])
+      )
+      mcp_note = (
+          f"UNAVAILABLE ({', '.join(registry.failed_servers)})"
+          if mcp_unavailable
+          else (
+              f"CONNECTED ({len(registry.tools_map)} tools)"
+              if mcp_configured
+              else "NOT CONFIGURED (0 servers)"
+          )
       )
       review_prompt = (
           f"## Verification Round {rno}\n"
           f"Candidate Fingerprint: `{candidate.fingerprint()[:16]}`\n"
-          f"Contract Fingerprint: `{contract_fingerprint[:12] or 'MISSING'}`\n"
-          f"Host Mechanical Integrity Pre-Check: {host_note}\n\n"
+          f"Contract Fingerprint: `{contract_spec.fingerprint[:12] or 'MISSING'}`\n"
+          f"Host Mechanical Integrity Pre-Check: {host_note}\n"
+          f"MCP Server State: {mcp_note}\n\n"
           f"## Original Task Instruction\n{session.instruction}\n\n"
           f"## Independent Governing Contract ({CONTRACT_PATH})\n"
           f"{contract_excerpt}\n\n"
@@ -2573,20 +2832,16 @@ async def solve(session: taskbridge.Session) -> str:
           f"[v3] verifier round {rno} output: {verdict_text[:1500]}"
       )
 
-      # Enforce post-audit read-only invariance against exact candidate hashes.
-      post_snap = await snapshot_deliverables(
-          session, baseline_hashes, worker.touched_paths
-      )
-      if not post_snap.ok or sorted(post_snap.files.items()) != list(
-          candidate.file_hashes
-      ):
+      # Enforce full-workspace read-only invariance (both inputs & deliverables).
+      post_full = await scan_workspace_hashes(session)
+      if not post_full.ok or post_full.files != expected_full:
         await session.log(
             f"[v3] WARNING: post-audit disk mismatch during round {rno}"
-            f" ({post_snap.error}); invalidating receipt as UNKNOWN"
+            f" ({post_full.error}); invalidating receipt as UNKNOWN"
         )
         return gates.Receipt(
             candidate_fingerprint="POST_AUDIT_MISMATCH",
-            contract_fingerprint=contract_fingerprint,
+            contract_fingerprint=contract_spec.fingerprint,
             checks={},
             raw_verdict_text=verdict_text,
             top_verdict=gates.Verdict.UNKNOWN,
@@ -2597,9 +2852,10 @@ async def solve(session: taskbridge.Session) -> str:
           required_gates=gates.REQUIRED_GATES,
           allow_na_gates=allow_na_gates,
       )
-      # Host mechanical integrity failures ALWAYS override GATE1_DELIVERABLES.
+      checks = dict(checks)
+
+      # Host mechanical / required-deliverable failures ALWAYS override GATE1.
       if host_issues:
-        checks = dict(checks)
         checks["GATE1_DELIVERABLES"] = gates.Check(
             gates.Verdict.FAIL, "host_check:" + "; ".join(host_issues[:10])
         )
@@ -2611,9 +2867,18 @@ async def solve(session: taskbridge.Session) -> str:
             + verdict_text
         )
 
+      # Unavailable MCP server can NEVER be certified PASS or N/A.
+      if mcp_unavailable:
+        checks["GATE5_MCP_STATE"] = gates.Check(
+            gates.Verdict.UNKNOWN,
+            "mcp_unavailable:" + ",".join(registry.failed_servers),
+        )
+        if top_verdict is gates.Verdict.PASS:
+          top_verdict = gates.Verdict.UNKNOWN
+
       return gates.Receipt(
           candidate_fingerprint=candidate.fingerprint(),
-          contract_fingerprint=contract_fingerprint,
+          contract_fingerprint=contract_spec.fingerprint,
           checks=checks,
           raw_verdict_text=verdict_text,
           top_verdict=top_verdict,
@@ -2625,6 +2890,11 @@ async def solve(session: taskbridge.Session) -> str:
       candidate: gates.Candidate, receipt: gates.Receipt, repair_limit: float
   ) -> gates.Candidate:
     rno = state["round"]
+    if not baseline_backup_ok:
+      await session.log(
+          "[v3] repair aborted: baseline input backup unavailable"
+      )
+      return candidate
     if candidate.fingerprint() not in state["backed_up_fps"]:
       ok = await backup_deliverables(
           session, dict(candidate.file_hashes), candidate.fingerprint()[:16]
@@ -2643,10 +2913,11 @@ async def solve(session: taskbridge.Session) -> str:
             f" deliverables (Round {rno}) and reported concrete defects:\n\n"
             f"{receipt.raw_verdict_text}\n\n"
             "Fix EVERY verified defect now without regressing any passing hard"
-            " constraint. Re-verify programmatically from the FINAL on-disk"
-            " bytes (and visually via `view_image` where applicable), update"
-            f" `{LEDGER_PATH}`, keep deliverable folders spotless, and reply"
-            " with your complete updated final engineering summary."
+            " constraint or mutating unrelated original input files. Re-verify"
+            " programmatically from the FINAL on-disk bytes (and visually via"
+            f" `view_image` where applicable), update `{LEDGER_PATH}`, keep"
+            " deliverable folders spotless, and reply with your complete"
+            " updated final engineering summary."
         ),
     })
     updated_summary = await worker.run_until_answer(
@@ -2654,32 +2925,41 @@ async def solve(session: taskbridge.Session) -> str:
         step_deadline_epoch=repair_limit,
     )
     updated_summary = updated_summary or candidate.final_message
-    new_snap = await snapshot_deliverables(
-        session, baseline_hashes, worker.touched_paths
-    )
-    if not new_snap.ok:
+    new_full = await scan_workspace_hashes(session)
+    if not new_full.ok:
       await session.log(
-          f"[v3] post-repair snapshot failed ({new_snap.error}); returning"
+          f"[v3] post-repair snapshot failed ({new_full.error}); returning"
           " previous candidate for rollback check"
       )
       return candidate
-    repaired = gates.Candidate.from_manifest(new_snap.files, updated_summary)
+    new_changed = {
+        p: h for p, h in new_full.files.items() if baseline_hashes.get(p) != h
+    }
+    for p in worker.touched_paths:
+      if p in new_full.files and p not in new_changed:
+        new_changed[p] = new_full.files[p]
+    repaired = gates.Candidate.from_manifest(new_changed, updated_summary)
     if await backup_deliverables(
-        session, new_snap.files, repaired.fingerprint()[:16]
+        session, new_changed, repaired.fingerprint()[:16]
     ):
       state["backed_up_fps"].add(repaired.fingerprint())
-    state["disk_files"] = dict(new_snap.files)
+    state["full_by_fp"][repaired.fingerprint()] = dict(new_full.files)
     return repaired
 
   audit_deadline = (
       loop.time() + 1800.0 if task_deadline is None else task_deadline
   )
-  # Only allow empty filesystem artifacts when MCP servers exist AND no files
-  # were created (e.g., pure MCP world-app email/ticket response tasks).
-  allow_empty = mcp_applicable and not initial_snap.files
+  # Pure-MCP empty-file exception ONLY when MCP is configured & healthy AND the
+  # independent contract requires ZERO filesystem deliverables.
+  allow_empty = (
+      mcp_configured
+      and not mcp_unavailable
+      and contract_spec.valid
+      and not contract_spec.required_files
+  )
   result = await gates.audit_with_repairs(
       initial_candidate,
-      contract_fingerprint,
+      contract_spec.fingerprint,
       gates.REQUIRED_GATES,
       audit_deadline,
       verify_candidate,
@@ -2690,33 +2970,53 @@ async def solve(session: taskbridge.Session) -> str:
       allow_empty_artifacts=allow_empty,
   )
 
-  # Publish verification: re-scan live disk and verify byte-for-byte match
-  # against `result.candidate`, restoring + re-hashing if tail edits drifted.
-  live_snap = await snapshot_deliverables(
-      session, baseline_hashes, worker.touched_paths
+  # Unified publish & rollback phase under a single absolute deadline.
+  publish_deadline = (
+      task_deadline
+      if task_deadline is not None
+      else loop.time() + eff_publish_reserve
   )
+
+  def _pub_timeout(cap: int = 30) -> int:
+    return max(5, min(cap, int(publish_deadline - loop.time())))
+
+  expected_final_full = state["full_by_fp"].get(result.candidate.fingerprint())
+  live_full = await scan_workspace_hashes(session, timeout_sec=_pub_timeout(30))
   final_verdict = result.verdict
   final_certified = result.certified_fingerprint
-  if not live_snap.ok:
+
+  if not live_full.ok or expected_final_full is None:
     final_verdict = gates.Verdict.UNKNOWN
     final_certified = None
     await session.log(
-        f"[v3] WARNING: final publish scan failed ({live_snap.error});"
+        f"[v3] WARNING: final publish scan failed ({live_full.error});"
         " uncertified"
     )
-  elif sorted(live_snap.files.items()) != list(result.candidate.file_hashes):
-    restored = await restore_deliverables(
-        session, result.candidate.fingerprint()[:16], live_snap.files
-    )
-    verify_snap = await snapshot_deliverables(
-        session, baseline_hashes, worker.touched_paths
-    )
-    rollback_verified = (
-        restored
-        and verify_snap.ok
-        and sorted(verify_snap.files.items())
-        == list(result.candidate.file_hashes)
-    )
+  elif live_full.files != expected_final_full:
+    rem_pub = publish_deadline - loop.time()
+    if rem_pub < 8.0:
+      restored = False
+      rollback_verified = False
+      await session.log(
+          f"[v3] WARNING: insufficient publish time ({rem_pub:.1f}s) for"
+          " rollback; leaving disk untouched and marking UNKNOWN"
+      )
+    else:
+      restored = await restore_deliverables(
+          session,
+          result.candidate.fingerprint()[:16],
+          live_full.files,
+          baseline_tag=BASELINE_TAG,
+          timeout_sec=_pub_timeout(30),
+      )
+      verify_full = await scan_workspace_hashes(
+          session, timeout_sec=_pub_timeout(25)
+      )
+      rollback_verified = (
+          restored
+          and verify_full.ok
+          and verify_full.files == expected_final_full
+      )
     if not rollback_verified:
       final_verdict = gates.Verdict.UNKNOWN
       final_certified = None
