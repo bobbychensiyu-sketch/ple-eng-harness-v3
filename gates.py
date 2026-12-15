@@ -205,6 +205,7 @@ class ContractSpec:
   required_files: tuple[str, ...] = ()
   archive_members: tuple[tuple[str, tuple[str, ...]], ...] = ()
   requires_mcp: bool = False
+  mcp_targets: tuple[str, ...] = ()
   reason: str = ""
 
 
@@ -248,6 +249,7 @@ def parse_contract_spec(
 
   req_files: list[str] = []
   archive_map: dict[str, list[str]] = {}
+  mcp_targets: list[str] = []
   structured_mcp: bool | None = None
   has_structured_deliverables = False
 
@@ -326,6 +328,18 @@ def parse_contract_spec(
             reason="malformed_requires_mcp_type",
         )
 
+    if "mcp_targets" in obj:
+      raw_targets = obj["mcp_targets"]
+      if not isinstance(raw_targets, list) or not all(
+          isinstance(x, str) and x.strip() for x in raw_targets
+      ):
+        return ContractSpec(
+            valid=False,
+            fingerprint="",
+            reason="malformed_mcp_targets_type",
+        )
+      mcp_targets.extend(x.strip() for x in raw_targets)
+
   # Fallback prose extraction ONLY when structured JSON did not declare fields.
   combined = cleaned + ("\n" + instruction if instruction else "")
   if not archive_map:
@@ -354,10 +368,16 @@ def parse_contract_spec(
     scrubbed = _NEGATED_MCP_RE.sub("", combined)
     requires_mcp = bool(_POSITIVE_MCP_RE.search(scrubbed))
 
+  # Every archive member rule binds a mandatory outer archive deliverable.
+  for arch_name in archive_map:
+    if arch_name not in req_files:
+      req_files.append(arch_name)
+
   dedup_files = tuple(dict.fromkeys(req_files))
   dedup_arch = tuple(
       (k, tuple(dict.fromkeys(v))) for k, v in sorted(archive_map.items())
   )
+  dedup_targets = tuple(dict.fromkeys(mcp_targets))
   fp = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()
   return ContractSpec(
       valid=True,
@@ -365,6 +385,7 @@ def parse_contract_spec(
       required_files=dedup_files,
       archive_members=dedup_arch,
       requires_mcp=requires_mcp,
+      mcp_targets=dedup_targets,
       reason="ok",
   )
 
@@ -998,6 +1019,9 @@ async def audit_with_repairs(
     review_reserve: float,
     publish_reserve: float,
     allow_empty_artifacts: bool = False,
+    cancel_exceptions: tuple[type[BaseException], ...] = (
+        asyncio.CancelledError,
+    ),
 ) -> Result:
   """Runs bounded independent audit + repair rounds with mandatory re-read."""
   if max_repairs < 0 or review_reserve <= 0 or publish_reserve < 0:
@@ -1013,7 +1037,7 @@ async def audit_with_repairs(
     try:
       async with asyncio.timeout_at(review_limit):
         receipt = await verify(current, review_limit)
-    except asyncio.CancelledError:
+    except cancel_exceptions:
       raise
     except Exception:
       history.append(Verdict.UNKNOWN)
@@ -1040,7 +1064,7 @@ async def audit_with_repairs(
     try:
       async with asyncio.timeout_at(repair_limit):
         repaired = await repair(current, receipt, repair_limit)
-    except asyncio.CancelledError:
+    except cancel_exceptions:
       raise
     except Exception:
       history.append(Verdict.UNKNOWN)

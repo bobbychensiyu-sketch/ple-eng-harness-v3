@@ -590,9 +590,11 @@ class MCPServer(taskbridge.MCPClient):
 
   async def call(
       self, name: str, arguments: dict[str, Any]
-  ) -> tuple[str, list[tuple[str, str, str]]]:
-    """Calls tool `name` and returns `(text, extracted_images)`."""
+  ) -> tuple[str, list[tuple[str, str, str]], bool]:
+    """Calls tool `name` and returns `(text, extracted_images, is_error)`."""
     result = await self.call_tool(name, arguments)
+    if not isinstance(result, dict):
+      return "error: invalid MCP tool response", [], True
     parts: list[str] = []
     images: list[tuple[str, str, str]] = []
     content = (
@@ -620,7 +622,44 @@ class MCPServer(taskbridge.MCPClient):
     if not parts and result.get("structuredContent") is not None:
       parts.append(json.dumps(result["structuredContent"]))
     text = "\n".join(parts) or "(no content)"
-    return (f"error: {text}" if result.get("isError") else text), images
+    is_err = bool(result.get("isError"))
+    return (f"error: {text}" if is_err else text), images, is_err
+
+
+def _is_valid_mcp_readback(
+    text: str, images: list[Any], is_err: bool
+) -> bool:
+  """Returns True only for verified non-error, non-empty MCP readback evidence."""
+  if is_err:
+    return False
+  stripped = str(text or "").strip()
+  if images and not stripped.lower().startswith("error:"):
+    return True
+  if (
+      not stripped
+      or stripped == "(no content)"
+      or stripped.lower().startswith("error:")
+  ):
+    return False
+  if stripped.startswith("{"):
+    try:
+      obj = json.loads(stripped)
+    except ValueError:
+      return True
+    if isinstance(obj, dict):
+      if not obj:
+        return False
+      if obj.get("isError") is True or obj.get("ok") is False:
+        return False
+      if str(obj.get("status", "")).strip().lower() in (
+          "error",
+          "failed",
+          "failure",
+      ):
+        return False
+      if obj.get("error") and len(obj) <= 4:
+        return False
+  return True
 
 
 class MCPRegistry:
@@ -725,15 +764,19 @@ class MCPRegistry:
           )
       )
 
-  async def connect(self) -> None:
-    """Connects to all MCP servers exposed by the task container."""
+  async def connect(self, timeout_sec: float = 60.0) -> None:
+    """Connects to all MCP servers exposed by the task container under deadline."""
     self.configured_servers = len(getattr(self.session, "mcp_servers", []) or [])
     self.failed_servers = []
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.5, float(timeout_sec))
     for spec in self.session.mcp_servers:
       server = MCPServer(self.session, spec)
+      rem = max(0.2, deadline - loop.time())
       try:
-        await server.start()
-      except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+        async with asyncio.timeout(rem):
+          await server.start()
+      except (taskbridge.TaskError, RuntimeError, ValueError, TimeoutError) as exc:
         self.failed_servers.append(server.name)
         await self.session.log(f"MCP server {server.name} unavailable: {exc}")
         continue
@@ -1060,6 +1103,119 @@ with open(os.path.join(snap_dir, "manifest.json"), "w", encoding="utf-8") as f:
 print(len(saved))
 """
 
+_SCAN_STAGE_PY = r"""
+import base64, hashlib, json, os, sys
+stage_dir = os.path.realpath(base64.b64decode(sys.argv[1]).decode("utf-8"))
+work_dir = os.path.realpath(base64.b64decode(sys.argv[2]).decode("utf-8"))
+spill_path = base64.b64decode(sys.argv[3]).decode("utf-8")
+inline_cap = int(sys.argv[4])
+skip_dirs = {
+    ".git", "node_modules", "__pycache__", ".venv", "venv", ".cache",
+    ".pytest_cache", ".mypy_cache", "lost+found"
+}
+logical = {}
+phys_map = {}
+errors = []
+if os.path.isdir(stage_dir):
+    for dp, dns, fns in os.walk(stage_dir):
+        dns[:] = [d for d in dns if d not in skip_dirs and not d.startswith(".ple_")]
+        for fn in fns:
+            fp = os.path.join(dp, fn)
+            if os.path.islink(fp) or not os.path.isfile(fp):
+                continue
+            try:
+                h = hashlib.sha256()
+                with open(fp, "rb") as f:
+                    for chunk in iter(lambda: f.read(65536), b""):
+                        h.update(chunk)
+                rel = os.path.relpath(fp, stage_dir)
+                lp = os.path.join(work_dir, rel)
+                logical[lp] = h.hexdigest()
+                phys_map[lp] = fp
+            except OSError as exc:
+                errors.append(f"{fp}:{exc}")
+if errors:
+    sys.stderr.write("SCAN_STAGE_ERRORS:" + ";".join(errors[:5]) + "\n")
+    sys.exit(3)
+payload_obj = {"logical": logical, "phys_map": phys_map}
+payload = json.dumps(payload_obj, sort_keys=True)
+raw = payload.encode("utf-8")
+if len(raw) <= inline_cap:
+    print("__PLE_SNAP_JSON__:" + payload)
+else:
+    os.makedirs(os.path.dirname(spill_path) or "/tmp", exist_ok=True)
+    with open(spill_path, "wb") as f:
+        f.write(raw)
+    meta = {
+        "path": spill_path,
+        "bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "count": len(logical),
+    }
+    print("__PLE_SNAP_FILE__:" + json.dumps(meta))
+"""
+
+_BACKUP_MAPPED_PY = r"""
+import base64, json, os, shutil, sys
+snap_dir = base64.b64decode(sys.argv[1]).decode("utf-8")
+pairs = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+os.makedirs(snap_dir, exist_ok=True)
+saved = []
+errors = []
+for idx, pair in enumerate(pairs):
+    logical, physical = pair[0], pair[1]
+    if not os.path.isfile(physical):
+        errors.append(f"missing:{physical}")
+        continue
+    dst = os.path.join(snap_dir, f"f_{idx}")
+    try:
+        shutil.copy2(physical, dst)
+        saved.append([logical, dst])
+    except OSError as exc:
+        errors.append(f"copy:{physical}:{exc}")
+if errors:
+    sys.stderr.write("BACKUP_ERRORS:" + ";".join(errors[:5]) + "\n")
+    sys.exit(4)
+with open(os.path.join(snap_dir, "manifest.json"), "w", encoding="utf-8") as f:
+    json.dump(saved, f)
+print(len(saved))
+"""
+
+_PREPARE_STAGE_PY = r"""
+import base64, os, shutil, sys
+src_dir = os.path.normpath(base64.b64decode(sys.argv[1]).decode("utf-8"))
+dst_dir = os.path.normpath(base64.b64decode(sys.argv[2]).decode("utf-8"))
+excl = os.path.normpath(base64.b64decode(sys.argv[3]).decode("utf-8"))
+if os.path.exists(dst_dir):
+    shutil.rmtree(dst_dir)
+os.makedirs(dst_dir, exist_ok=True)
+SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
+copied = 0
+if os.path.isdir(src_dir):
+    for dp, dns, fns in os.walk(src_dir, followlinks=False):
+        norm_dp = os.path.normpath(dp)
+        if norm_dp == excl or norm_dp.startswith(excl + os.sep) or norm_dp == dst_dir or norm_dp.startswith(dst_dir + os.sep):
+            dns[:] = []
+            continue
+        dns[:] = [
+            d for d in dns
+            if d not in SKIP_DIRS
+            and os.path.normpath(os.path.join(dp, d)) not in (excl, dst_dir, "/tmp/_ple_work")
+        ]
+        rel_dir = os.path.relpath(dp, src_dir)
+        out_dir = dst_dir if rel_dir == "." else os.path.join(dst_dir, rel_dir)
+        os.makedirs(out_dir, exist_ok=True)
+        for fn in fns:
+            sp = os.path.join(dp, fn)
+            tp = os.path.join(out_dir, fn)
+            if os.path.islink(sp):
+                continue
+            if os.path.isfile(sp):
+                shutil.copy2(sp, tp)
+                copied += 1
+print(copied)
+"""
+
 _RESTORE_PY = r"""
 import base64, json, os, shutil, sys
 snap_dir = base64.b64decode(sys.argv[1]).decode("utf-8")
@@ -1079,6 +1235,20 @@ if os.path.isfile(bmf):
     with open(bmf, "r", encoding="utf-8") as f:
         base_map = {p: src for p, src in json.load(f)}
 
+def _atomic_copy(src, dst):
+    parent = os.path.dirname(dst) or "/"
+    os.makedirs(parent, exist_ok=True)
+    tmp = f"{dst}.ple_tmp_{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
 errors = []
 # 1. Delete ONLY files newly created outside both candidate and original baseline.
 for p in current_paths:
@@ -1092,16 +1262,14 @@ for p in current_paths:
 for p, src in base_map.items():
     if p not in saved_map:
         try:
-            os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
-            shutil.copy2(src, p)
+            _atomic_copy(src, p)
         except OSError as exc:
             errors.append(f"restore_baseline:{p}:{exc}")
 
-# 3. Restore EVERY candidate deliverable file.
+# 3. Restore EVERY candidate deliverable file atomically.
 for p, src in saved_map.items():
     try:
-        os.makedirs(os.path.dirname(p) or "/", exist_ok=True)
-        shutil.copy2(src, p)
+        _atomic_copy(src, p)
     except OSError as exc:
         errors.append(f"restore_candidate:{p}:{exc}")
 
@@ -1234,6 +1402,35 @@ def _extract_marked_payload(
   return raw[idx + len(marker) :].strip(), ""
 
 
+def _is_session_cancelled(session: Any) -> bool:
+  """Returns True when the underlying TaskBridge transport is cancelled."""
+  ev = getattr(session, "cancelled", None)
+  return bool(ev is not None and callable(getattr(ev, "is_set", None)) and ev.is_set())
+
+
+async def _exec_with_deadline(
+    session: taskbridge.Session,
+    cmd: str,
+    timeout_sec: int,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
+  """Runs `session.exec` bounded by BOTH remote timeout and local asyncio.timeout."""
+  if _is_session_cancelled(session):
+    raise taskbridge.Cancelled()
+  loop = asyncio.get_running_loop()
+  eff_timeout = max(2, int(timeout_sec))
+  local_wait = float(eff_timeout) + 2.0
+  if deadline is not None:
+    rem = deadline - loop.time()
+    if rem < 1.5:
+      raise TimeoutError("local_rpc_deadline_exceeded")
+    eff_timeout = max(1, min(eff_timeout, int(rem)))
+    local_wait = max(1.5, min(local_wait, rem))
+  async with asyncio.timeout(local_wait):
+    return await session.exec(cmd, eff_timeout)
+
+
 async def _read_spilled_manifest(
     session: taskbridge.Session,
     meta: dict[str, Any],
@@ -1247,23 +1444,20 @@ async def _read_spilled_manifest(
   expected_sha = str(meta.get("sha256") or "")
   if not path or total_bytes <= 0 or not expected_sha:
     return None, "invalid_spill_meta"
-  loop = asyncio.get_running_loop()
   chunks: list[bytes] = []
   offset = 0
   while offset < total_bytes:
-    per_timeout = max(5, int(timeout_sec))
-    if deadline is not None:
-      rem = deadline - loop.time()
-      if rem < 2.0:
-        return None, "chunk_deadline_exceeded"
-      per_timeout = max(2, min(per_timeout, int(rem)))
     cmd = (
         f"python3 -c {shlex.quote(_READ_CHUNK_PY)} "
         f"{base64.b64encode(path.encode('utf-8')).decode('ascii')} "
         f"{offset} {_SNAP_CHUNK_BYTES}"
     )
     try:
-      res = await session.exec(cmd, per_timeout)
+      res = await _exec_with_deadline(
+          session, cmd, max(5, int(timeout_sec)), deadline=deadline
+      )
+    except TimeoutError:
+      return None, "chunk_deadline_exceeded"
     except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
       return None, f"chunk_exec_error:{exc}"
     b64_payload, err = _extract_marked_payload(res, "__PLE_CHUNK__:")
@@ -1290,16 +1484,12 @@ async def scan_workspace_hashes(
     timeout_sec: int = 45,
     *,
     deadline: float | None = None,
+    roots: list[str] | None = None,
 ) -> SnapshotResult:
   """Full streaming SHA-256 scan with chunked spill support & truncation guard."""
-  loop = asyncio.get_running_loop()
-  eff_timeout = max(5, int(timeout_sec))
-  if deadline is not None:
-    rem = deadline - loop.time()
-    if rem < 2.0:
-      return SnapshotResult(False, {}, "snapshot_deadline_exceeded")
-    eff_timeout = max(2, min(eff_timeout, int(rem)))
-  roots_json = json.dumps(_deliverable_roots(session))
+  roots_json = json.dumps(
+      roots if roots is not None else _deliverable_roots(session)
+  )
   spill_path = posixpath.join(SNAPSHOT_ROOT, "_snap_manifest.json")
   cmd = (
       f"python3 -c {shlex.quote(_SNAPSHOT_PY)} "
@@ -1308,7 +1498,11 @@ async def scan_workspace_hashes(
       f"{_SNAP_INLINE_MAX_BYTES}"
   )
   try:
-    res = await session.exec(cmd, eff_timeout)
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
+  except TimeoutError:
+    return SnapshotResult(False, {}, "snapshot_deadline_exceeded")
   except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
     return SnapshotResult(False, {}, f"exec_error:{exc}")
 
@@ -1363,6 +1557,74 @@ async def scan_workspace_hashes(
     return SnapshotResult(False, {}, f"snapshot_json_error:{exc}")
 
 
+async def scan_stage_workspace(
+    session: taskbridge.Session,
+    stage_dir: str,
+    timeout_sec: int = 45,
+    *,
+    deadline: float | None = None,
+) -> tuple[SnapshotResult, dict[str, str]]:
+  """Scans isolated `stage_dir` and maps paths to canonical `workdir` keys."""
+  spill_path = posixpath.join(SNAPSHOT_ROOT, "_stage_manifest.json")
+  cmd = (
+      f"python3 -c {shlex.quote(_SCAN_STAGE_PY)} "
+      f"{base64.b64encode(stage_dir.encode('utf-8')).decode('ascii')} "
+      f"{base64.b64encode(session.workdir.encode('utf-8')).decode('ascii')} "
+      f"{base64.b64encode(spill_path.encode('utf-8')).decode('ascii')} "
+      f"{_SNAP_INLINE_MAX_BYTES}"
+  )
+  try:
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
+  except TimeoutError:
+    return SnapshotResult(False, {}, "stage_snapshot_deadline_exceeded"), {}
+  except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
+    return SnapshotResult(False, {}, f"stage_exec_error:{exc}"), {}
+
+  if res.get("timed_out"):
+    return SnapshotResult(False, {}, "stage_snapshot_timed_out"), {}
+  if res.get("truncated"):
+    return SnapshotResult(False, {}, "stage_snapshot_output_truncated"), {}
+  if res.get("exit_code") != 0:
+    return (
+        SnapshotResult(
+            False,
+            {},
+            f"stage_exit_{res.get('exit_code')}:{(res.get('output') or '')[:200]}",
+        ),
+        {},
+    )
+  raw = res.get("output") or ""
+  if _SNAPSHOT_FILE_MARKER in raw:
+    meta_str, err = _extract_marked_payload(res, _SNAPSHOT_FILE_MARKER)
+    if err or meta_str is None:
+      return SnapshotResult(False, {}, err), {}
+    try:
+      meta = json.loads(meta_str)
+    except ValueError as exc:
+      return SnapshotResult(False, {}, f"stage_spill_meta_error:{exc}"), {}
+    data_bytes, err = await _read_spilled_manifest(
+        session, meta, timeout_sec, deadline=deadline
+    )
+    if err or data_bytes is None:
+      return SnapshotResult(False, {}, err), {}
+    payload = data_bytes.decode("utf-8")
+  else:
+    payload, err = _extract_marked_payload(res, _SNAPSHOT_MARKER)
+    if err or payload is None:
+      return SnapshotResult(False, {}, err), {}
+  try:
+    parsed = json.loads(payload)
+    logical = {str(k): str(v) for k, v in (parsed.get("logical") or {}).items()}
+    phys_map = {
+        str(k): str(v) for k, v in (parsed.get("phys_map") or {}).items()
+    }
+    return SnapshotResult(True, logical, ""), phys_map
+  except (ValueError, AttributeError) as exc:
+    return SnapshotResult(False, {}, f"stage_json_error:{exc}"), {}
+
+
 def _diff_workspace(
     baseline: dict[str, str],
     current_full: dict[str, str],
@@ -1401,15 +1663,62 @@ async def backup_deliverables(
     deliverables: dict[str, str],
     tag: str,
     timeout_sec: int = 45,
+    *,
+    deadline: float | None = None,
 ) -> bool:
   """Copies specified on-disk files into `/tmp/_ple_work/snapshots/<tag>`."""
   snap_dir = posixpath.join(SNAPSHOT_ROOT, re.sub(r"[^A-Za-z0-9_.-]", "_", tag))
   paths_json = json.dumps(sorted(deliverables.keys()))
   cmd = _build_python_cmd(_BACKUP_PY, snap_dir, paths_json)
   try:
-    res = await session.exec(cmd, max(5, int(timeout_sec)))
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
     return res.get("exit_code") == 0 and not res.get("timed_out")
-  except (taskbridge.TaskError, RuntimeError, ValueError):
+  except (TimeoutError, taskbridge.TaskError, RuntimeError, ValueError):
+    return False
+
+
+async def backup_mapped_deliverables(
+    session: taskbridge.Session,
+    logical_to_physical: dict[str, str],
+    tag: str,
+    timeout_sec: int = 45,
+    *,
+    deadline: float | None = None,
+) -> bool:
+  """Copies staged physical files into snapshot indexed by logical paths."""
+  snap_dir = posixpath.join(SNAPSHOT_ROOT, re.sub(r"[^A-Za-z0-9_.-]", "_", tag))
+  pairs_json = json.dumps(sorted(logical_to_physical.items()))
+  cmd = _build_python_cmd(_BACKUP_MAPPED_PY, snap_dir, pairs_json)
+  try:
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
+    return res.get("exit_code") == 0 and not res.get("timed_out")
+  except (TimeoutError, taskbridge.TaskError, RuntimeError, ValueError):
+    return False
+
+
+async def prepare_repair_stage(
+    session: taskbridge.Session,
+    src_workdir: str,
+    stage_workdir: str,
+    exclude_prefix: str,
+    timeout_sec: int = 45,
+    *,
+    deadline: float | None = None,
+) -> bool:
+  """Creates an isolated staging copy of `src_workdir` under `stage_workdir`."""
+  cmd = _build_python_cmd(
+      _PREPARE_STAGE_PY, src_workdir, stage_workdir, exclude_prefix
+  )
+  try:
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
+    return res.get("exit_code") == 0 and not res.get("timed_out")
+  except (TimeoutError, taskbridge.TaskError, RuntimeError, ValueError):
     return False
 
 
@@ -1420,6 +1729,7 @@ async def restore_deliverables(
     *,
     baseline_tag: str = BASELINE_TAG,
     timeout_sec: int = 45,
+    deadline: float | None = None,
 ) -> bool:
   """Restores candidate deliverables AND original baseline inputs cleanly.
 
@@ -1433,9 +1743,11 @@ async def restore_deliverables(
   cur_json = json.dumps(sorted(current_full_files.keys()))
   cmd = _build_python_cmd(_RESTORE_PY, snap_dir, base_dir, cur_json)
   try:
-    res = await session.exec(cmd, max(5, int(timeout_sec)))
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
     return res.get("exit_code") == 0 and not res.get("timed_out")
-  except (taskbridge.TaskError, RuntimeError, ValueError):
+  except (TimeoutError, taskbridge.TaskError, RuntimeError, ValueError):
     return False
 
 
@@ -1445,21 +1757,31 @@ async def host_check_deliverables(
     *,
     contract_spec: gates.ContractSpec | None = None,
     timeout_sec: int = 45,
+    deadline: float | None = None,
+    path_map: dict[str, str] | None = None,
 ) -> tuple[bool, list[str]]:
   """Host-side deterministic structural & contract deliverable check."""
   issues: list[str] = []
-  if contract_spec is not None and contract_spec.required_files:
-    issues.extend(
-        gates.reconcile_required_deliverables(
-            contract_spec.required_files,
-            deliverables,
-            workdir=getattr(session, "workdir", ""),
-        )
-    )
+  if contract_spec is not None:
+    req_all = list(contract_spec.required_files)
+    for arch_name, _ in contract_spec.archive_members:
+      if arch_name not in req_all:
+        req_all.append(arch_name)
+    if req_all:
+      issues.extend(
+          gates.reconcile_required_deliverables(
+              tuple(req_all),
+              deliverables,
+              workdir=getattr(session, "workdir", ""),
+          )
+      )
   if not deliverables:
     return True, issues
 
-  paths_json = json.dumps(sorted(deliverables.keys()))
+  physical_paths = [
+      (path_map.get(p, p) if path_map else p) for p in sorted(deliverables.keys())
+  ]
+  paths_json = json.dumps(physical_paths)
   arch_reqs = (
       {k: list(v) for k, v in contract_spec.archive_members}
       if contract_spec is not None
@@ -1467,7 +1789,11 @@ async def host_check_deliverables(
   )
   cmd = _build_python_cmd(_HOST_INTEGRITY_PY, paths_json, json.dumps(arch_reqs))
   try:
-    res = await session.exec(cmd, max(5, int(timeout_sec)))
+    res = await _exec_with_deadline(
+        session, cmd, max(5, int(timeout_sec)), deadline=deadline
+    )
+  except TimeoutError:
+    return False, ["host_check_deadline_exceeded"]
   except (taskbridge.TaskError, RuntimeError, ValueError) as exc:
     return False, [f"host_check_exec_error:{exc}"]
   payload, err = _extract_marked_payload(res, _HOST_CHECK_MARKER)
@@ -1516,6 +1842,10 @@ class Agent:
     self.touched_paths: list[str] = []
     self.readonly_violations: list[str] = []
     self.mcp_read_calls: int = 0
+    self.mcp_read_servers: set[str] = set()
+    self.mcp_read_evidence: list[dict[str, Any]] = []
+    self.staging_dir: str | None = None
+    self._tools_token_estimate: int = len(json.dumps(self.tools)) // 4
     left = self.session.time_left()
     self.finish_margin = (
         FINISH_MARGIN_SEC
@@ -2006,7 +2336,7 @@ class Agent:
         total_chars += len(
             json.dumps({k: v for k, v in m.items() if k != "output_items"})
         )
-    return max(1, total_chars // 4 + image_tokens)
+    return max(1, total_chars // 4 + image_tokens + self._tools_token_estimate)
 
   async def stream(
       self,
@@ -2238,9 +2568,24 @@ class Agent:
               " is blocked"
           )
         server, t = self.registry.tools_map[name]
-        text, images = await server.call(t["name"], args)
-        if self.readonly:
+        call_res = await server.call(t["name"], args)
+        if len(call_res) == 3:
+          text, images, is_err = call_res
+        else:
+          text, images = call_res
+          is_err = str(text).startswith("error:")
+        if self.readonly and _is_valid_mcp_readback(text, images, is_err):
           self.mcp_read_calls += 1
+          srv_name = str(getattr(server, "name", "") or "")
+          if srv_name:
+            self.mcp_read_servers.add(srv_name)
+          self.mcp_read_evidence.append({
+              "server": srv_name,
+              "tool": str(t.get("name", "")),
+              "alias": name,
+              "args": args,
+              "text": str(text)[:500],
+          })
         if images:
           self._pending_images.extend(images)
         return clip(text)
@@ -2281,10 +2626,58 @@ class Agent:
       return f"error: {type(exc).__name__}: {exc}"
 
   def path(self, path: str) -> str:
+    if self.staging_dir:
+      stage = posixpath.normpath(self.staging_dir.replace("\\", "/"))
+      wd = posixpath.normpath(self.session.workdir.replace("\\", "/"))
+      p_clean = path.replace("\\", "/")
+      is_abs = p_clean.startswith("/") or (
+          len(p_clean) >= 3 and p_clean[1] == ":" and p_clean[2] == "/"
+      )
+      if not is_abs:
+        return posixpath.normpath(posixpath.join(stage, p_clean))
+      norm = posixpath.normpath(p_clean)
+      if norm == stage or norm.startswith(stage + "/"):
+        return norm
+      if wd != "/" and (
+          norm == wd
+          or norm.startswith(wd + "/")
+          or norm.lower() == wd.lower()
+          or norm.lower().startswith(wd.lower() + "/")
+      ):
+        rel = norm[len(wd):].lstrip("/")
+        return posixpath.normpath(posixpath.join(stage, rel)) if rel else stage
+      return norm
     return posixpath.normpath(
         path
         if path.startswith("/")
         else posixpath.join(self.session.workdir, path)
+    )
+
+  def _logical_path(self, resolved: str) -> str:
+    if not self.staging_dir:
+      return resolved
+    stage = posixpath.normpath(self.staging_dir)
+    wd = posixpath.normpath(self.session.workdir)
+    if resolved == stage:
+      return wd
+    if resolved.startswith(stage + "/"):
+      rel = resolved[len(stage):].lstrip("/")
+      return posixpath.normpath(posixpath.join(wd, rel))
+    return resolved
+
+  def _check_stage_write_allowed(self, resolved: str) -> str | None:
+    if not self.staging_dir:
+      return None
+    stage = posixpath.normpath(self.staging_dir)
+    if (
+        resolved == stage
+        or resolved.startswith(stage + "/")
+        or resolved.startswith("/tmp/")
+    ):
+      return None
+    return (
+        f"error: isolated repair staging blocks direct writes to {resolved};"
+        f" write inside {stage} or use relative paths"
     )
 
   async def bash(
@@ -2303,6 +2696,21 @@ class Agent:
             f"error: {self.role} is read-only; blocked mutating bash command"
             f" ({reason}). Only /tmp/_ple_verify/ may be written."
         )
+    exec_command = command
+    if self.staging_dir:
+      stage = posixpath.normpath(self.staging_dir)
+      wd = posixpath.normpath(self.session.workdir)
+      if not self.readonly and wd != "/":
+        stripped_cmd = command.replace(stage, "")
+        if wd in stripped_cmd:
+          safe_wd, reason_wd = gates.is_bash_readonly_safe(stripped_cmd)
+          if not safe_wd:
+            return (
+                f"error: isolated repair staging blocks mutating bash command"
+                f" targeting {wd} ({reason_wd}); use relative paths inside"
+                f" {stage}"
+            )
+      exec_command = f"cd {shlex.quote(stage)} && {command}"
     cap = int(self.session.limits.get("exec_timeout_sec") or 600)
     rem = self._remaining_sec(
         reserve=min(self.finish_margin, 30.0), step_deadline=step_deadline
@@ -2310,7 +2718,7 @@ class Agent:
     if rem is not None:
       cap = min(cap, max(1, int(rem)))
     result = await self.session.exec(
-        command, taskbridge.positive_int(timeout_sec, 180, cap)
+        exec_command, taskbridge.positive_int(timeout_sec, 180, cap)
     )
     note = " (timed out)" if result.get("timed_out") else ""
     return (
@@ -2388,17 +2796,24 @@ class Agent:
       self, path: str, content: str, append: bool = False
   ) -> str:
     resolved = self.path(path)
+    blocked = self._check_stage_write_allowed(resolved)
+    if blocked:
+      return blocked
     size = await self.session.write_file(
         resolved, content, append=bool(append)
     )
-    if not resolved.startswith("/tmp/") and resolved not in self.touched_paths:
-      self.touched_paths.append(resolved)
+    logical = self._logical_path(resolved)
+    if not logical.startswith("/tmp/") and logical not in self.touched_paths:
+      self.touched_paths.append(logical)
     return f"{resolved} now holds {size} bytes"
 
   async def edit_file(
       self, path: str, old_text: str, new_text: str, replace_all: bool = False
   ) -> str:
     resolved = self.path(path)
+    blocked = self._check_stage_write_allowed(resolved)
+    if blocked:
+      return blocked
     text = (await self.session.read_file(resolved)).decode("utf-8")
     count = text.count(old_text) if old_text else 0
     if count == 0:
@@ -2412,8 +2827,9 @@ class Agent:
         resolved,
         text.replace(old_text, new_text, -1 if replace_all else 1),
     )
-    if not resolved.startswith("/tmp/") and resolved not in self.touched_paths:
-      self.touched_paths.append(resolved)
+    logical = self._logical_path(resolved)
+    if not logical.startswith("/tmp/") and logical not in self.touched_paths:
+      self.touched_paths.append(logical)
     return f"replaced {count if replace_all else 1} occurrence(s) in {resolved}"
 
   def unread(self) -> list[dict[str, Any]]:
@@ -2579,7 +2995,10 @@ async def solve(session: taskbridge.Session) -> str:
   budget.remaining_audits = MAX_REPAIR_ROUNDS + 1
 
   registry = MCPRegistry(session)
-  await registry.connect()
+  mcp_connect_timeout = (
+      60.0 if total_time is None else max(10.0, min(60.0, total_time * 0.10))
+  )
+  await registry.connect(timeout_sec=mcp_connect_timeout)
   mcp_configured = registry.configured_servers > 0
   mcp_unavailable = bool(registry.failed_servers)
 
@@ -2663,6 +3082,8 @@ async def solve(session: taskbridge.Session) -> str:
               stop_reserve=eff_publish_reserve + eff_review_reserve,
               step_deadline_epoch=contract_deadline,
           )
+      except (asyncio.CancelledError, taskbridge.Cancelled):
+        raise
       except (TimeoutError, Exception):
         timed_out_contract = True
 
@@ -2720,6 +3141,8 @@ async def solve(session: taskbridge.Session) -> str:
         )
     else:
       summary = await worker.run_until_answer()
+  except (asyncio.CancelledError, taskbridge.Cancelled):
+    raise
   except (TimeoutError, Exception) as exc:
     await session.log(
         f"[v3] initial worker stopped early ({type(exc).__name__}: {str(exc)[:200]})"
@@ -2775,20 +3198,76 @@ async def solve(session: taskbridge.Session) -> str:
   state: dict[str, Any] = {
       "round": 0,
       "last_safe": initial_candidate,
+      "official_candidate": initial_candidate,
+      "official_fp": initial_candidate.fingerprint(),
+      "official_dirty": False,
       "full_by_fp": {initial_candidate.fingerprint(): dict(initial_full_snap.files)},
+      "staged_dir_by_fp": {},
+      "path_map_by_fp": {},
       "backed_up_fps": (
           {initial_candidate.fingerprint()} if initial_backup_ok else set()
       ),
   }
+
+  def _merge_non_workdir_roots(
+      logical: dict[str, str], logical_to_phys: dict[str, str]
+  ) -> tuple[dict[str, str], dict[str, str]]:
+    """Preserves files from non-workdir roots alongside staged workdir files."""
+    merged_logical = dict(logical)
+    merged_phys = dict(logical_to_phys)
+    base_official = state["full_by_fp"].get(state["official_fp"], {})
+    wd_prefix = ""
+    if logical:
+      sample = next(iter(logical))
+      # Canonical prefix up to the scanned workdir root.
+      wd_norm = session.workdir.replace("\\", "/").rstrip("/")
+      if sample.replace("\\", "/").lower().startswith(wd_norm.lower() + "/"):
+        wd_prefix = wd_norm.lower() + "/"
+    for k, v in base_official.items():
+      if k in merged_logical:
+        continue
+      if wd_prefix and k.replace("\\", "/").lower().startswith(wd_prefix):
+        continue
+      # Only preserve files outside workdir (not deleted workdir files).
+      k_parts = k.replace("\\", "/").lower()
+      wd_tail = "/" + posixpath.basename(
+          session.workdir.replace("\\", "/").rstrip("/")
+      ).lower() + "/"
+      if wd_tail in k_parts:
+        continue
+      merged_logical[k] = v
+      merged_phys[k] = k
+    return merged_logical, merged_phys
+
+  async def _scan_logical_workspace(
+      stage_dir: str | None,
+      *,
+      timeout_sec: int = 45,
+      deadline: float | None = None,
+  ) -> SnapshotResult:
+    if not stage_dir:
+      return await scan_workspace_hashes(
+          session, timeout_sec=timeout_sec, deadline=deadline
+      )
+    snap, phys_map = await scan_stage_workspace(
+        session, stage_dir, timeout_sec=timeout_sec, deadline=deadline
+    )
+    if not snap.ok:
+      return snap
+    logical, _ = _merge_non_workdir_roots(snap.files, phys_map)
+    return SnapshotResult(True, logical, "")
 
   async def verify_candidate(
       candidate: gates.Candidate, review_limit: float
   ) -> gates.Receipt:
     state["round"] += 1
     rno = state["round"]
-    expected_full = state["full_by_fp"].get(candidate.fingerprint())
+    cand_fp = candidate.fingerprint()
+    expected_full = state["full_by_fp"].get(cand_fp)
+    stage_dir: str | None = state["staged_dir_by_fp"].get(cand_fp)
+    path_map: dict[str, str] | None = state["path_map_by_fp"].get(cand_fp)
     try:
-      pre_full = await scan_workspace_hashes(session)
+      pre_full = await _scan_logical_workspace(stage_dir, deadline=review_limit)
       if (
           not pre_full.ok
           or expected_full is None
@@ -2808,7 +3287,11 @@ async def solve(session: taskbridge.Session) -> str:
 
       # Host-side deterministic deliverable, archive, JSON, CSV check.
       host_ok, host_issues = await host_check_deliverables(
-          session, dict(candidate.file_hashes), contract_spec=contract_spec
+          session,
+          dict(candidate.file_hashes),
+          contract_spec=contract_spec,
+          deadline=review_limit,
+          path_map=path_map,
       )
       if not host_ok:
         await session.log(
@@ -2847,7 +3330,7 @@ async def solve(session: taskbridge.Session) -> str:
       )
       review_prompt = (
           f"## Verification Round {rno}\n"
-          f"Candidate Fingerprint: `{candidate.fingerprint()[:16]}`\n"
+          f"Candidate Fingerprint: `{cand_fp[:16]}`\n"
           f"Contract Fingerprint: `{contract_spec.fingerprint[:12] or 'MISSING'}`\n"
           f"Host Mechanical Integrity Pre-Check: {host_note}\n"
           f"MCP Server State: {mcp_note}\n\n"
@@ -2868,6 +3351,7 @@ async def solve(session: taskbridge.Session) -> str:
       verifier = Agent(
           session, registry, role="verifier", record_final=False, budget=budget
       )
+      verifier.staging_dir = stage_dir
       verifier.init_conversation(VERIFIER_SYSTEM, review_prompt)
       step_end = min(review_limit, loop.time() + VERIFIER_MAX_STEP_SEC)
       await session.log(
@@ -2898,7 +3382,9 @@ async def solve(session: taskbridge.Session) -> str:
         )
 
       # Enforce full-workspace read-only invariance (both inputs & deliverables).
-      post_full = await scan_workspace_hashes(session)
+      post_full = await _scan_logical_workspace(
+          stage_dir, deadline=review_limit
+      )
       if not post_full.ok or post_full.files != expected_full:
         await session.log(
             f"[v3] WARNING: post-audit disk mismatch during round {rno}"
@@ -2941,24 +3427,55 @@ async def solve(session: taskbridge.Session) -> str:
         if top_verdict is gates.Verdict.PASS:
           top_verdict = gates.Verdict.UNKNOWN
 
-      # Pure-MCP empty-file certification requires actual read-only MCP readback.
-      if (
-          mcp_configured
-          and not mcp_unavailable
-          and not candidate.has_artifacts
-          and verifier.mcp_read_calls <= 0
-      ):
-        checks["GATE5_MCP_STATE"] = gates.Check(
-            gates.Verdict.UNKNOWN, "mcp_no_readback_executed"
+      # Both pure-MCP and hybrid MCP+file tasks require verified readback evidence.
+      mcp_evidence_required = (
+          (mcp_configured and not mcp_unavailable) or contract_spec.requires_mcp
+      )
+      if mcp_evidence_required:
+        configured_names = {
+            str(s.get("name", ""))
+            for s in (getattr(session, "mcp_servers", []) or [])
+            if isinstance(s, dict) and s.get("name")
+        }
+        valid_server_match = (
+            not configured_names
+            or bool(verifier.mcp_read_servers & configured_names)
         )
-        if top_verdict is gates.Verdict.PASS:
-          top_verdict = gates.Verdict.UNKNOWN
+        if verifier.mcp_read_calls <= 0 or not valid_server_match:
+          checks["GATE5_MCP_STATE"] = gates.Check(
+              gates.Verdict.UNKNOWN, "mcp_no_verified_readback"
+          )
+          if top_verdict is gates.Verdict.PASS:
+            top_verdict = gates.Verdict.UNKNOWN
+        elif contract_spec.mcp_targets:
+          haystack = "\n".join(
+              f"{e['server']} {e['tool']} {e['alias']} "
+              f"{json.dumps(e.get('args', {}), sort_keys=True)}"
+              f" {e.get('text', '')}"
+              for e in verifier.mcp_read_evidence
+          ).lower()
+          missing_targets = [
+              tgt
+              for tgt in contract_spec.mcp_targets
+              if tgt.lower() not in haystack
+          ]
+          if missing_targets:
+            checks["GATE5_MCP_STATE"] = gates.Check(
+                gates.Verdict.UNKNOWN,
+                "mcp_target_mismatch:" + ",".join(missing_targets[:5]),
+            )
+            if top_verdict is gates.Verdict.PASS:
+              top_verdict = gates.Verdict.UNKNOWN
 
-      if top_verdict in (gates.Verdict.PASS, gates.Verdict.FAIL) and not candidate.missing_baseline:
+      if (
+          top_verdict in (gates.Verdict.PASS, gates.Verdict.FAIL)
+          and not candidate.missing_baseline
+          and stage_dir is None
+      ):
         state["last_safe"] = candidate
 
       return gates.Receipt(
-          candidate_fingerprint=candidate.fingerprint(),
+          candidate_fingerprint=cand_fp,
           contract_fingerprint=contract_spec.fingerprint,
           checks=checks,
           raw_verdict_text=verdict_text,
@@ -2978,7 +3495,10 @@ async def solve(session: taskbridge.Session) -> str:
       return candidate
     if candidate.fingerprint() not in state["backed_up_fps"]:
       ok = await backup_deliverables(
-          session, dict(candidate.file_hashes), candidate.fingerprint()[:16]
+          session,
+          dict(candidate.file_hashes),
+          candidate.fingerprint()[:16],
+          deadline=repair_limit,
       )
       if not ok:
         await session.log(
@@ -2987,12 +3507,34 @@ async def solve(session: taskbridge.Session) -> str:
         return candidate
       state["backed_up_fps"].add(candidate.fingerprint())
 
+    src_for_stage = (
+        state["staged_dir_by_fp"].get(candidate.fingerprint()) or session.workdir
+    )
+    stage_workdir = posixpath.join(SNAPSHOT_ROOT, f"stage_r{rno}", "workdir")
+    stage_ok = await prepare_repair_stage(
+        session,
+        src_for_stage,
+        stage_workdir,
+        SNAPSHOT_ROOT,
+        deadline=repair_limit,
+    )
+    if not stage_ok:
+      await session.log(
+          "[v3] repair aborted: failed to prepare isolated repair staging dir"
+      )
+      return candidate
+
+    pre_repair_official = state["full_by_fp"].get(state["official_fp"])
     worker.messages.append({
         "role": "user",
         "content": (
             f"An independent Principal Engineering Auditor checked your"
             f" deliverables (Round {rno}) and reported concrete defects:\n\n"
             f"{receipt.raw_verdict_text}\n\n"
+            f"ISOLATED REPAIR STAGING: Your workspace copy is isolated at"
+            f" `{stage_workdir}`. All relative paths and `{session.workdir}`"
+            " edits operate inside this staging copy; verified results will be"
+            " promoted atomically to the official deliverables after audit.\n"
             "Fix EVERY verified defect now without regressing any passing hard"
             " constraint or mutating unrelated original input files. Re-verify"
             " programmatically from the FINAL on-disk bytes (and visually via"
@@ -3001,31 +3543,85 @@ async def solve(session: taskbridge.Session) -> str:
             " updated final engineering summary."
         ),
     })
-    updated_summary = await worker.run_until_answer(
-        stop_reserve=eff_publish_reserve + eff_review_reserve,
-        step_deadline_epoch=repair_limit,
-    )
+    worker.staging_dir = stage_workdir
+    try:
+      updated_summary = await worker.run_until_answer(
+          stop_reserve=eff_publish_reserve + eff_review_reserve,
+          step_deadline_epoch=repair_limit,
+      )
+    finally:
+      worker.staging_dir = None
     updated_summary = updated_summary or candidate.final_message
-    new_full = await scan_workspace_hashes(session)
-    if not new_full.ok:
+
+    # Verify whether official workspace remained untouched (isolated staging).
+    live_official = await scan_workspace_hashes(session, deadline=repair_limit)
+    if not live_official.ok:
       await session.log(
-          f"[v3] post-repair snapshot failed ({new_full.error}); returning"
-          " previous candidate for rollback check"
+          f"[v3] post-repair official scan failed ({live_official.error});"
+          " returning previous candidate"
       )
       return candidate
+
+    if (
+        pre_repair_official is not None
+        and live_official.files != pre_repair_official
+    ):
+      # Direct-write fallback (e.g., harness-external mutation): track dirty disk
+      # so publish/cancel boundary still rolls back cleanly.
+      state["official_dirty"] = True
+      new_changed, new_missing = _diff_workspace(
+          baseline_hashes, live_official.files, worker.touched_paths
+      )
+      repaired = gates.Candidate.from_manifest(
+          new_changed, updated_summary, missing_baseline=new_missing
+      )
+      rep_fp = repaired.fingerprint()
+      if rep_fp not in state["full_by_fp"]:
+        state["full_by_fp"][rep_fp] = dict(live_official.files)
+      if rep_fp not in state["backed_up_fps"] and await backup_deliverables(
+          session, new_changed, rep_fp[:16], deadline=repair_limit
+      ):
+        state["backed_up_fps"].add(rep_fp)
+      return repaired
+
+    # Normal isolated staging path: official workspace stayed 100% intact!
+    stage_snap, stage_phys_map = await scan_stage_workspace(
+        session, stage_workdir, deadline=repair_limit
+    )
+    if not stage_snap.ok:
+      await session.log(
+          f"[v3] post-repair stage scan failed ({stage_snap.error}); returning"
+          " previous candidate"
+      )
+      return candidate
+    logical_full, logical_to_phys = _merge_non_workdir_roots(
+        stage_snap.files, stage_phys_map
+    )
     new_changed, new_missing = _diff_workspace(
-        baseline_hashes, new_full.files, worker.touched_paths
+        baseline_hashes, logical_full, worker.touched_paths
     )
     repaired = gates.Candidate.from_manifest(
         new_changed, updated_summary, missing_baseline=new_missing
     )
     rep_fp = repaired.fingerprint()
-    if rep_fp not in state["full_by_fp"]:
-      state["full_by_fp"][rep_fp] = dict(new_full.files)
-    if rep_fp not in state["backed_up_fps"] and await backup_deliverables(
-        session, new_changed, rep_fp[:16]
-    ):
+    if rep_fp == candidate.fingerprint():
+      return candidate
+    stage_backup_pairs = {
+        k: logical_to_phys.get(k, k) for k in new_changed
+    }
+    if rep_fp not in state["backed_up_fps"]:
+      backed_ok = await backup_mapped_deliverables(
+          session, stage_backup_pairs, rep_fp[:16], deadline=repair_limit
+      )
+      if not backed_ok:
+        await session.log(
+            "[v3] post-repair staged backup failed; discarding unbacked repair"
+        )
+        return candidate
       state["backed_up_fps"].add(rep_fp)
+    state["full_by_fp"][rep_fp] = dict(logical_full)
+    state["staged_dir_by_fp"][rep_fp] = stage_workdir
+    state["path_map_by_fp"][rep_fp] = dict(logical_to_phys)
     return repaired
 
   audit_deadline = (
@@ -3044,6 +3640,8 @@ async def solve(session: taskbridge.Session) -> str:
       target: gates.Candidate, pub_deadline: float
   ) -> tuple[bool, bool, str]:
     """Ensures disk matches `target`; returns `(needs_restore, ok, detail)`."""
+    if _is_session_cancelled(session):
+      return True, False, "session_cancelled"
     expected_full = state["full_by_fp"].get(target.fingerprint())
     live_full = await scan_workspace_hashes(
         session, timeout_sec=30, deadline=pub_deadline
@@ -3051,16 +3649,21 @@ async def solve(session: taskbridge.Session) -> str:
     if not live_full.ok or expected_full is None:
       return True, False, f"scan_failed:{live_full.error}"
     if live_full.files == expected_full:
+      state["official_dirty"] = False
+      state["official_candidate"] = target
+      state["official_fp"] = target.fingerprint()
       return False, True, "already_matched"
     rem_pub = pub_deadline - loop.time()
     if rem_pub < 8.0:
       return True, False, f"insufficient_publish_time:{rem_pub:.1f}s"
+    state["official_dirty"] = True
     restored = await restore_deliverables(
         session,
         target.fingerprint()[:16],
         live_full.files,
         baseline_tag=BASELINE_TAG,
         timeout_sec=max(5, min(30, int(rem_pub))),
+        deadline=pub_deadline,
     )
     verify_full = await scan_workspace_hashes(
         session, timeout_sec=25, deadline=pub_deadline
@@ -3068,6 +3671,10 @@ async def solve(session: taskbridge.Session) -> str:
     verified = (
         restored and verify_full.ok and verify_full.files == expected_full
     )
+    if verified:
+      state["official_dirty"] = False
+      state["official_candidate"] = target
+      state["official_fp"] = target.fingerprint()
     return True, verified, f"restored={restored}, verified={verified}"
 
   try:
@@ -3082,8 +3689,24 @@ async def solve(session: taskbridge.Session) -> str:
         review_reserve=eff_review_reserve,
         publish_reserve=eff_publish_reserve,
         allow_empty_artifacts=allow_empty,
+        cancel_exceptions=(asyncio.CancelledError, taskbridge.Cancelled),
     )
-  except asyncio.CancelledError:
+  except (asyncio.CancelledError, taskbridge.Cancelled) as exc:
+    is_transport_cancelled = isinstance(
+        exc, taskbridge.Cancelled
+    ) or _is_session_cancelled(session)
+    if is_transport_cancelled:
+      # Protocol cancel closes RPC transport immediately: send ZERO follow-up
+      # frames. Because repairs ran in isolated staging, official disk stays
+      # intact at `official_candidate` unless mutated directly.
+      if not state["official_dirty"]:
+        session.final_message = state["official_candidate"].final_message
+      else:
+        session.final_message = (
+            "[UNVERIFIED: task cancelled by evaluator while official workspace"
+            " was mutating; prior summary withheld]"
+        )
+      raise
     safe_target: gates.Candidate = state["last_safe"]
     cancel_deadline = loop.time() + max(15.0, min(45.0, eff_publish_reserve))
     try:
@@ -3107,31 +3730,75 @@ async def solve(session: taskbridge.Session) -> str:
       )
     raise
 
+  if _is_session_cancelled(session):
+    if not state["official_dirty"]:
+      session.final_message = state["official_candidate"].final_message
+    else:
+      session.final_message = (
+          "[UNVERIFIED: task cancelled before publish; prior summary withheld]"
+      )
+    raise taskbridge.Cancelled()
+
   # Unified publish & rollback phase under a single absolute deadline.
   publish_deadline = (
       task_deadline
       if task_deadline is not None
       else loop.time() + eff_publish_reserve
   )
-  needs_restore, disk_ok, detail = await _reconcile_disk_to_candidate(
-      result.candidate, publish_deadline
-  )
+  try:
+    needs_restore, disk_ok, detail = await _reconcile_disk_to_candidate(
+        result.candidate, publish_deadline
+    )
+  except taskbridge.Cancelled:
+    if not state["official_dirty"]:
+      session.final_message = state["official_candidate"].final_message
+    else:
+      session.final_message = (
+          "[UNVERIFIED: task cancelled during publish; disk state unverified]"
+      )
+    raise
+
   final_verdict = result.verdict
   final_certified = result.certified_fingerprint
   published_message = result.candidate.final_message
 
   if needs_restore:
+    action_lbl = (
+        "promoted staged candidate"
+        if result.candidate.fingerprint() in state["staged_dir_by_fp"]
+        else "rolled back unverified tail edit to candidate"
+    )
     await session.log(
-        f"[v3] rolled back unverified tail edit to candidate"
+        f"[v3] {action_lbl}"
         f" {result.candidate.fingerprint()[:12]} ({detail})"
     )
   if not disk_ok:
     final_verdict = gates.Verdict.UNKNOWN
     final_certified = None
-    published_message = (
-        "[UNVERIFIED: final disk state could not be verified/restored"
-        f" ({detail}); prior summary withheld to avoid disk/summary mismatch]"
-    )
+    kept_prev = False
+    prev_cand: gates.Candidate = state["official_candidate"]
+    prev_expected = state["full_by_fp"].get(state["official_fp"])
+    if (
+        result.candidate.fingerprint() != state["official_fp"]
+        and prev_expected is not None
+        and not _is_session_cancelled(session)
+    ):
+      check_prev = await scan_workspace_hashes(
+          session, timeout_sec=15, deadline=publish_deadline
+      )
+      if check_prev.ok and check_prev.files == prev_expected:
+        state["official_dirty"] = False
+        published_message = prev_cand.final_message
+        kept_prev = True
+        await session.log(
+            f"[v3] staged publish failed ({detail}); official disk verified"
+            f" intact at previous candidate {prev_cand.fingerprint()[:12]}"
+        )
+    if not kept_prev:
+      published_message = (
+          "[UNVERIFIED: final disk state could not be verified/restored"
+          f" ({detail}); prior summary withheld to avoid disk/summary mismatch]"
+      )
 
   session.final_message = published_message
   await session.log(
