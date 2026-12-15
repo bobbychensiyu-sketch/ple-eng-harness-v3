@@ -626,6 +626,45 @@ class MCPServer(taskbridge.MCPClient):
     return (f"error: {text}" if is_err else text), images, is_err
 
 
+_DRIVER_OMIT_LINE_RE = re.compile(
+    r"^\[(?:image omitted:.*|[^\]]+content not shown)\]$", re.I
+)
+
+
+def _has_substantive_json_value(obj: Any) -> bool:
+  """Returns True when a parsed JSON value holds non-empty domain data."""
+  if obj is None:
+    return False
+  if isinstance(obj, bool):
+    return False
+  if isinstance(obj, (int, float)):
+    return True
+  if isinstance(obj, str):
+    s = obj.strip()
+    return bool(s) and s != "(no content)" and not _DRIVER_OMIT_LINE_RE.match(s)
+  if isinstance(obj, list):
+    return any(_has_substantive_json_value(x) for x in obj)
+  if isinstance(obj, dict):
+    if not obj:
+      return False
+    return any(_has_substantive_json_value(v) for v in obj.values())
+  return False
+
+
+def _extract_json_scalars(obj: Any, out: list[str]) -> None:
+  """Collects scalar string/number values from a parsed JSON response."""
+  if isinstance(obj, dict):
+    for v in obj.values():
+      _extract_json_scalars(v, out)
+  elif isinstance(obj, list):
+    for item in obj:
+      _extract_json_scalars(item, out)
+  elif isinstance(obj, (str, int, float)) and not isinstance(obj, bool):
+    s = str(obj).strip()
+    if s:
+      out.append(s)
+
+
 def _is_valid_mcp_readback(
     text: str, images: list[Any], is_err: bool
 ) -> bool:
@@ -641,14 +680,17 @@ def _is_valid_mcp_readback(
       or stripped.lower().startswith("error:")
   ):
     return False
-  if stripped.startswith("{"):
+  non_empty_lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+  if non_empty_lines and all(
+      _DRIVER_OMIT_LINE_RE.match(ln) for ln in non_empty_lines
+  ):
+    return False
+  if stripped[0] in ("{", "[", '"') or stripped in ("null", "true", "false"):
     try:
       obj = json.loads(stripped)
     except ValueError:
       return True
     if isinstance(obj, dict):
-      if not obj:
-        return False
       if obj.get("isError") is True or obj.get("ok") is False:
         return False
       if str(obj.get("status", "")).strip().lower() in (
@@ -659,7 +701,31 @@ def _is_valid_mcp_readback(
         return False
       if obj.get("error") and len(obj) <= 4:
         return False
+    if not _has_substantive_json_value(obj):
+      return False
   return True
+
+
+def _mcp_response_matches_target(response_text: str, target: str) -> bool:
+  """Verifies `target` appears in the MCP server's RESPONSE payload only."""
+  tgt = (target or "").strip().lower()
+  if not tgt:
+    return False
+  stripped = (response_text or "").strip()
+  if not stripped:
+    return False
+  if stripped[0] in ("{", "["):
+    try:
+      parsed = json.loads(stripped)
+    except ValueError:
+      parsed = None
+    if parsed is not None:
+      scalars: list[str] = []
+      _extract_json_scalars(parsed, scalars)
+      return any(
+          s.lower() == tgt or tgt in s.lower() for s in scalars
+      )
+  return tgt in stripped.lower()
 
 
 class MCPRegistry:
@@ -1235,89 +1301,151 @@ if os.path.isfile(bmf):
     with open(bmf, "r", encoding="utf-8") as f:
         base_map = {p: src for p, src in json.load(f)}
 
-def _atomic_copy(src, dst):
-    parent = os.path.dirname(dst) or "/"
-    os.makedirs(parent, exist_ok=True)
-    tmp = f"{dst}.ple_tmp_{os.getpid()}"
-    try:
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    finally:
+pid = os.getpid()
+to_remove = [
+    p for p in current_paths
+    if p not in saved_map and p not in base_map and os.path.isfile(p)
+]
+to_write = []
+for p, src in base_map.items():
+    if p not in saved_map:
+        to_write.append((p, src, "restore_baseline"))
+for p, src in saved_map.items():
+    to_write.append((p, src, "restore_candidate"))
+
+# Phase 1: Validate every source and pre-stage all temp files + undo backups
+# BEFORE mutating a single official file.
+missing_sources = [
+    f"{tag}:{p}:missing_source:{src}"
+    for p, src, tag in to_write
+    if not os.path.isfile(src)
+]
+if missing_sources:
+    sys.stderr.write("RESTORE_ERRORS:" + ";".join(missing_sources[:5]) + "\n")
+    sys.exit(5)
+
+undo_dir = os.path.join(snap_dir, f"_tx_undo_{pid}")
+staged_temps = []
+undo_records = {}
+errors = []
+
+def _cleanup_tx():
+    for _, tmp, _ in staged_temps:
         if os.path.exists(tmp):
             try:
                 os.remove(tmp)
             except OSError:
                 pass
+    if os.path.isdir(undo_dir):
+        shutil.rmtree(undo_dir, ignore_errors=True)
 
-errors = []
-# 1. Delete ONLY files newly created outside both candidate and original baseline.
-for p in current_paths:
-    if p not in saved_map and p not in base_map and os.path.isfile(p):
-        try:
-            os.remove(p)
-        except OSError as exc:
-            errors.append(f"remove:{p}:{exc}")
-
-# 2. Restore EVERY original baseline file not intentionally superseded by candidate.
-for p, src in base_map.items():
-    if p not in saved_map:
-        try:
-            _atomic_copy(src, p)
-        except OSError as exc:
-            errors.append(f"restore_baseline:{p}:{exc}")
-
-# 3. Restore EVERY candidate deliverable file atomically.
-for p, src in saved_map.items():
-    try:
-        _atomic_copy(src, p)
-    except OSError as exc:
-        errors.append(f"restore_candidate:{p}:{exc}")
-
-if errors:
+try:
+    os.makedirs(undo_dir, exist_ok=True)
+    # Record pre-transaction state for every official file that will be touched.
+    all_targets = list(dict.fromkeys(to_remove + [p for p, _, _ in to_write]))
+    for idx, dst in enumerate(all_targets):
+        if os.path.isfile(dst):
+            bk = os.path.join(undo_dir, f"u_{idx}")
+            shutil.copy2(dst, bk)
+            undo_records[dst] = bk
+        else:
+            undo_records[dst] = None
+    # Stage every replacement into a sibling temp file first.
+    for idx, (dst, src, tag) in enumerate(to_write):
+        parent = os.path.dirname(dst) or "/"
+        os.makedirs(parent, exist_ok=True)
+        tmp = f"{dst}.ple_tx_{pid}_{idx}"
+        shutil.copy2(src, tmp)
+        staged_temps.append((dst, tmp, tag))
+except OSError as exc:
+    errors.append(f"stage:{exc}")
+    _cleanup_tx()
     sys.stderr.write("RESTORE_ERRORS:" + ";".join(errors[:5]) + "\n")
     sys.exit(5)
+
+# Phase 2: Commit transaction; roll back ALL committed paths on any error.
+committed = []
+try:
+    for p in to_remove:
+        if os.path.isfile(p):
+            os.remove(p)
+            committed.append(p)
+    for dst, tmp, tag in staged_temps:
+        os.replace(tmp, dst)
+        committed.append(dst)
+except OSError as exc:
+    errors.append(f"commit:{exc}")
+    for dst in reversed(list(dict.fromkeys(committed))):
+        bk = undo_records.get(dst)
+        try:
+            if bk is not None and os.path.isfile(bk):
+                rtmp = f"{dst}.ple_undo_{pid}"
+                shutil.copy2(bk, rtmp)
+                os.replace(rtmp, dst)
+            elif os.path.isfile(dst):
+                os.remove(dst)
+        except OSError as rb_exc:
+            errors.append(f"rollback:{dst}:{rb_exc}")
+    _cleanup_tx()
+    sys.stderr.write("RESTORE_ERRORS:" + ";".join(errors[:5]) + "\n")
+    sys.exit(5)
+
+_cleanup_tx()
 print(len(saved_map))
 """
 
 _HOST_INTEGRITY_PY = r"""
 import base64, csv, json, os, pathlib, sys, zipfile
 from collections import Counter
-paths = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+raw_items = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 arch_reqs = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 issues = []
-for p in paths:
-    if not os.path.isfile(p):
-        issues.append(f"missing:{p}")
+for item in raw_items:
+    if isinstance(item, list) and len(item) == 2:
+        logical_p, phys_p = str(item[0]), str(item[1])
+    else:
+        logical_p = phys_p = str(item)
+    if not os.path.isfile(phys_p):
+        issues.append(f"missing:{logical_p}")
         continue
-    sz = os.path.getsize(p)
+    sz = os.path.getsize(phys_p)
     if sz == 0:
-        issues.append(f"empty_file:{p}")
+        issues.append(f"empty_file:{logical_p}")
         continue
-    ext = os.path.splitext(p)[1].lower()
-    base_name = os.path.basename(p).lower()
-    norm_p = p.replace("\\", "/").lower()
+    ext = os.path.splitext(logical_p)[1].lower() or os.path.splitext(phys_p)[1].lower()
+    base_name = os.path.basename(logical_p).lower()
+    norm_p = logical_p.replace("\\", "/").lstrip("./").lower()
+    norm_p_abs = logical_p.replace("\\", "/").lower()
     try:
         if ext in (".zip", ".xlsx", ".docx", ".pptx"):
-            with zipfile.ZipFile(p, "r") as z:
+            with zipfile.ZipFile(phys_p, "r") as z:
                 bad = z.testzip()
                 if bad:
-                    issues.append(f"crc:{p}:{bad}")
+                    issues.append(f"crc:{logical_p}:{bad}")
                 info = z.infolist()
                 file_members = [i.filename for i in info if not i.is_dir()]
                 if not file_members:
-                    issues.append(f"empty_zip:{p}")
+                    issues.append(f"empty_zip:{logical_p}")
                 counts = Counter(i.filename for i in info)
                 for name, n in counts.items():
                     pp = pathlib.PurePosixPath(name)
                     if n != 1 or pp.is_absolute() or ".." in pp.parts or "\\" in name:
-                        issues.append(f"ambiguous_zip_member:{p}:{name}")
+                        issues.append(f"ambiguous_zip_member:{logical_p}:{name}")
                         break
-                # Verify contract-required members with exact directory fidelity.
+                # Verify contract-required members using LOGICAL path matching.
                 norm_members = {m.lstrip("./"): m for m in file_members}
                 for req_arch, req_members in arch_reqs.items():
-                    ra = req_arch.replace("\\", "/").lstrip("./")
-                    ra_l = ra.lower()
-                    if base_name == ra_l or norm_p.endswith("/" + ra_l) or norm_p == ra_l:
+                    ra_raw = req_arch.replace("\\", "/")
+                    ra_abs = ra_raw.lower()
+                    ra_rel = ra_raw.lstrip("./").lower()
+                    is_abs_req = ra_raw.startswith("/")
+                    if is_abs_req:
+                        arch_matched = (norm_p_abs == ra_abs)
+                    elif "/" in ra_rel:
+                        arch_matched = (norm_p == ra_rel or norm_p.endswith("/" + ra_rel))
+                    else:
+                        arch_matched = (base_name == ra_rel or norm_p == ra_rel)
+                    if arch_matched:
                         for rm in req_members:
                             rm_norm = rm.replace("\\", "/").lstrip("./")
                             matched_member = None
@@ -1335,19 +1463,19 @@ for p in paths:
                                             matched_member = m
                                             break
                             if matched_member is None:
-                                issues.append(f"missing_zip_member:{p}:{rm}")
+                                issues.append(f"missing_zip_member:{logical_p}:{rm}")
                             else:
                                 raw = z.read(matched_member)
                                 if not raw.strip():
-                                    issues.append(f"blank_zip_member:{p}:{matched_member}")
+                                    issues.append(f"blank_zip_member:{logical_p}:{matched_member}")
                                 elif matched_member.lower().endswith(".json"):
                                     json.loads(raw.decode("utf-8-sig"))
                                 elif matched_member.lower().endswith(".csv"):
                                     rows = list(csv.reader(raw.decode("utf-8-sig").splitlines()))
                                     if len(rows) < 2:
-                                        issues.append(f"empty_zip_csv:{p}:{matched_member}")
+                                        issues.append(f"empty_zip_csv:{logical_p}:{matched_member}")
         elif ext == ".json":
-            with open(p, "r", encoding="utf-8-sig") as f:
+            with open(phys_p, "r", encoding="utf-8-sig") as f:
                 def _u(pairs):
                     if len(dict(pairs)) != len(pairs):
                         raise ValueError("duplicate_json_key")
@@ -1356,12 +1484,12 @@ for p in paths:
                     raise ValueError(f"invalid_json_const:{v}")
                 json.load(f, object_pairs_hook=_u, parse_constant=_bad)
         elif ext == ".csv":
-            with open(p, "r", encoding="utf-8-sig", newline="") as f:
+            with open(phys_p, "r", encoding="utf-8-sig", newline="") as f:
                 rows = list(csv.reader(f))
                 if not rows:
-                    issues.append(f"empty_csv:{p}")
+                    issues.append(f"empty_csv:{logical_p}")
     except Exception as exc:
-        issues.append(f"corrupt:{p}:{type(exc).__name__}:{exc}")
+        issues.append(f"corrupt:{logical_p}:{type(exc).__name__}:{exc}")
 print("__PLE_HOST_CHECK__:" + json.dumps(issues))
 """
 
@@ -1778,10 +1906,11 @@ async def host_check_deliverables(
   if not deliverables:
     return True, issues
 
-  physical_paths = [
-      (path_map.get(p, p) if path_map else p) for p in sorted(deliverables.keys())
+  path_pairs = [
+      [p, (path_map.get(p, p) if path_map else p)]
+      for p in sorted(deliverables.keys())
   ]
-  paths_json = json.dumps(physical_paths)
+  paths_json = json.dumps(path_pairs)
   arch_reqs = (
       {k: list(v) for k, v in contract_spec.archive_members}
       if contract_spec is not None
@@ -2698,11 +2827,17 @@ class Agent:
         )
     exec_command = command
     if self.staging_dir:
-      stage = posixpath.normpath(self.staging_dir)
-      wd = posixpath.normpath(self.session.workdir)
-      if not self.readonly and wd != "/":
-        stripped_cmd = command.replace(stage, "")
+      stage = posixpath.normpath(self.staging_dir.replace("\\", "/"))
+      wd = posixpath.normpath(self.session.workdir.replace("\\", "/"))
+      if wd != "/":
+        stripped_cmd = command.replace("\\", "/").replace(stage, "")
         if wd in stripped_cmd:
+          if self.readonly:
+            return (
+                f"error: staged audit must inspect candidate files inside"
+                f" {stage} (use relative paths or {stage}/...), never official"
+                f" {wd}"
+            )
           safe_wd, reason_wd = gates.is_bash_readonly_safe(stripped_cmd)
           if not safe_wd:
             return (
@@ -3328,17 +3463,33 @@ async def solve(session: taskbridge.Session) -> str:
               else "NOT CONFIGURED (0 servers)"
           )
       )
+      manifest_view = (
+          {
+              (path_map.get(p, p) if path_map else p): sha
+              for p, sha in candidate.file_hashes
+          }
+          if stage_dir
+          else dict(candidate.file_hashes)
+      )
+      stage_notice = (
+          f"Staged Candidate Audit Root: `{stage_dir}` (inspect candidate"
+          f" bytes via relative paths or `{stage_dir}/...`; NEVER open"
+          f" official `{session.workdir}`)\n"
+          if stage_dir
+          else ""
+      )
       review_prompt = (
           f"## Verification Round {rno}\n"
           f"Candidate Fingerprint: `{cand_fp[:16]}`\n"
           f"Contract Fingerprint: `{contract_spec.fingerprint[:12] or 'MISSING'}`\n"
+          f"{stage_notice}"
           f"Host Mechanical Integrity Pre-Check: {host_note}\n"
           f"MCP Server State: {mcp_note}\n\n"
           f"## Original Task Instruction\n{session.instruction}\n\n"
           f"## Independent Governing Contract ({CONTRACT_PATH})\n"
           f"{contract_excerpt}\n\n"
           f"## Final On-Disk Deliverables (full streaming SHA-256)\n"
-          f"{_format_manifest(dict(candidate.file_hashes))}\n\n"
+          f"{_format_manifest(manifest_view)}\n\n"
           f"## Worker Ledger ({LEDGER_PATH}: status={ledger_status},"
           f" lines={ledger_lines}, sha256={ledger_sha[:12]})\n"
           f"{ledger_preview or '(not written)'}\n\n"
@@ -3448,16 +3599,18 @@ async def solve(session: taskbridge.Session) -> str:
           if top_verdict is gates.Verdict.PASS:
             top_verdict = gates.Verdict.UNKNOWN
         elif contract_spec.mcp_targets:
-          haystack = "\n".join(
-              f"{e['server']} {e['tool']} {e['alias']} "
-              f"{json.dumps(e.get('args', {}), sort_keys=True)}"
-              f" {e.get('text', '')}"
-              for e in verifier.mcp_read_evidence
-          ).lower()
+          # Match targets strictly against server RESPONSE payloads only
+          # (never request arguments, tool names, or aliases).
+          response_texts = [
+              str(e.get("text", "")) for e in verifier.mcp_read_evidence
+          ]
           missing_targets = [
               tgt
               for tgt in contract_spec.mcp_targets
-              if tgt.lower() not in haystack
+              if not any(
+                  _mcp_response_matches_target(resp, tgt)
+                  for resp in response_texts
+              )
           ]
           if missing_targets:
             checks["GATE5_MCP_STATE"] = gates.Check(
@@ -3739,6 +3892,15 @@ async def solve(session: taskbridge.Session) -> str:
       )
     raise taskbridge.Cancelled()
 
+  # Never promote an uncertified staged candidate (FAIL/UNKNOWN) over an intact
+  # official workspace; only promote staged repairs that achieved PASS.
+  publish_target = result.candidate
+  if (
+      result.candidate.fingerprint() in state["staged_dir_by_fp"]
+      and result.verdict is not gates.Verdict.PASS
+  ):
+    publish_target = state["official_candidate"]
+
   # Unified publish & rollback phase under a single absolute deadline.
   publish_deadline = (
       task_deadline
@@ -3747,7 +3909,7 @@ async def solve(session: taskbridge.Session) -> str:
   )
   try:
     needs_restore, disk_ok, detail = await _reconcile_disk_to_candidate(
-        result.candidate, publish_deadline
+        publish_target, publish_deadline
     )
   except taskbridge.Cancelled:
     if not state["official_dirty"]:
@@ -3760,17 +3922,17 @@ async def solve(session: taskbridge.Session) -> str:
 
   final_verdict = result.verdict
   final_certified = result.certified_fingerprint
-  published_message = result.candidate.final_message
+  published_message = publish_target.final_message
 
   if needs_restore:
     action_lbl = (
         "promoted staged candidate"
-        if result.candidate.fingerprint() in state["staged_dir_by_fp"]
+        if publish_target.fingerprint() in state["staged_dir_by_fp"]
         else "rolled back unverified tail edit to candidate"
     )
     await session.log(
         f"[v3] {action_lbl}"
-        f" {result.candidate.fingerprint()[:12]} ({detail})"
+        f" {publish_target.fingerprint()[:12]} ({detail})"
     )
   if not disk_ok:
     final_verdict = gates.Verdict.UNKNOWN
@@ -3779,7 +3941,7 @@ async def solve(session: taskbridge.Session) -> str:
     prev_cand: gates.Candidate = state["official_candidate"]
     prev_expected = state["full_by_fp"].get(state["official_fp"])
     if (
-        result.candidate.fingerprint() != state["official_fp"]
+        publish_target.fingerprint() != state["official_fp"]
         and prev_expected is not None
         and not _is_session_cancelled(session)
     ):
