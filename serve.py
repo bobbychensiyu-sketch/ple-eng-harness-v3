@@ -583,6 +583,7 @@ class MCPServer(taskbridge.MCPClient):
     super().__init__(session, spec["url"], client="ple-eng-verifier-v3")
     self.name = spec["name"]
     self.tools: list[dict[str, Any]] = []
+    self.last_structured_content: Any = None
 
   async def start(self) -> None:
     """Initializes the MCP session and fetches the server's tool list."""
@@ -593,9 +594,11 @@ class MCPServer(taskbridge.MCPClient):
       self, name: str, arguments: dict[str, Any]
   ) -> tuple[str, list[tuple[str, str, str]], bool]:
     """Calls tool `name` and returns `(text, extracted_images, is_error)`."""
+    self.last_structured_content = None
     result = await self.call_tool(name, arguments)
     if not isinstance(result, dict):
       return "error: invalid MCP tool response", [], True
+    self.last_structured_content = result.get("structuredContent")
     parts: list[str] = []
     images: list[tuple[str, str, str]] = []
     content = (
@@ -699,12 +702,39 @@ _MCP_NON_IDENTITY_KEYS = frozenset({
     "requested_id",
     "search",
     "filter",
+    "filters",
+    "params",
+    "parameters",
+    "arguments",
+    "args",
     "prompt",
     "summary",
     "body",
     "text",
     "trace_id",
     "request_id",
+    "correlation_id",
+    "last_id",
+    "next_id",
+    "prev_id",
+    "previous_id",
+    "cursor_id",
+    "before_id",
+    "after_id",
+    "since_id",
+    "until_id",
+    "max_id",
+    "min_id",
+    "start_id",
+    "end_id",
+    "page_id",
+    "cursor",
+    "pagination",
+    "paging",
+    "page_info",
+    "pageinfo",
+    "meta",
+    "metadata",
 })
 
 
@@ -818,11 +848,17 @@ def _json_record_matches_target(obj: Any, tgt: str) -> bool:
   return False
 
 
-def _mcp_response_matches_target(response_text: str, target: str) -> bool:
+def _mcp_response_matches_target(
+    response_text: str, target: str, *, structured: Any = None
+) -> bool:
   """Verifies `target` matches a named object identity in the RESPONSE only."""
   tgt = (target or "").strip().lower()
   if not tgt:
     return False
+  # When structuredContent is present, rely strictly on structured records
+  # rather than display text that may echo query parameters.
+  if structured is not None:
+    return _json_record_matches_target(structured, tgt)
   stripped = (response_text or "").strip()
   if not stripped:
     return False
@@ -834,15 +870,25 @@ def _mcp_response_matches_target(response_text: str, target: str) -> bool:
     if parsed is not None:
       return _json_record_matches_target(parsed, tgt)
   # Plain-text response fallback: strict token-boundary match (rejects WO-10420)
-  # and ignore request/note echo lines.
+  # and ignore request/note/query echo lines or inline query fragments.
   pat = re.compile(
       rf"(?<![A-Za-z0-9_-]){re.escape(tgt)}(?![A-Za-z0-9_-])", re.I
   )
   for line in stripped.splitlines():
     ls = line.strip()
-    if re.match(r"^(?:note|comment|request(?:ed)?|query|error)\s*[:=]", ls, re.I):
+    if re.match(
+        r"^(?:note|comment|request(?:ed)?|quer(?:y|ied)|param(?:s)?|filter|cursor|last_id|error)\s*[:=]",
+        ls,
+        re.I,
+    ):
       continue
-    if pat.search(ls):
+    scrubbed = re.sub(
+        r"(?:\b(?:query|queried|requested|request|filter|params?|cursor|last_id)\b\s*(?:for|=|:)?\s*[^\s,;)]+)",
+        "",
+        ls,
+        flags=re.I,
+    )
+    if pat.search(scrubbed):
       return True
   return False
 
@@ -1418,13 +1464,16 @@ errors = []
 for dst in reversed(targets):
     bk = undo_records.get(dst)
     try:
-        if bk is not None and os.path.isfile(bk):
+        if bk is not None:
+            if not os.path.isfile(bk):
+                errors.append(f"missing_undo:{dst}:{bk}")
+                continue
             parent = os.path.dirname(dst) or "/"
             os.makedirs(parent, exist_ok=True)
             rtmp = f"{dst}.ple_rec_{pid}"
             shutil.copy2(bk, rtmp)
             os.replace(rtmp, dst)
-        elif bk is None and os.path.isfile(dst):
+        elif os.path.isfile(dst):
             os.remove(dst)
     except OSError as exc:
         errors.append(f"recover:{dst}:{exc}")
@@ -2992,6 +3041,7 @@ class Agent:
               "alias": name,
               "args": args,
               "text": str(text),
+              "structured": getattr(server, "last_structured_content", None),
           })
         if images:
           self._pending_images.extend(images)
@@ -3113,7 +3163,11 @@ class Agent:
     if self.staging_dir:
       stage = posixpath.normpath(self.staging_dir.replace("\\", "/"))
       wd = posixpath.normpath(self.session.workdir.replace("\\", "/"))
-      stripped_cmd = command.replace("\\", "/").replace(stage, "")
+      stripped_cmd = re.sub(
+          rf"{re.escape(stage)}(?:/[^\s'\";&|)]*)?",
+          "__STAGE__",
+          command.replace("\\", "/"),
+      )
       if wd == "/":
         # Root workdir: block referencing official deliverable roots outside stage.
         official_roots = ("/app", "/workspace", "/output", "/filesystem")
@@ -3908,16 +3962,17 @@ async def solve(session: taskbridge.Session) -> str:
             top_verdict = gates.Verdict.UNKNOWN
         elif contract_spec.mcp_targets:
           # Match targets strictly against server RESPONSE payloads only
-          # (never request arguments, tool names, or aliases).
-          response_texts = [
-              str(e.get("text", "")) for e in verifier.mcp_read_evidence
-          ]
+          # (prioritizing structuredContent when present; never request args).
           missing_targets = [
               tgt
               for tgt in contract_spec.mcp_targets
               if not any(
-                  _mcp_response_matches_target(resp, tgt)
-                  for resp in response_texts
+                  _mcp_response_matches_target(
+                      str(e.get("text", "")),
+                      tgt,
+                      structured=e.get("structured"),
+                  )
+                  for e in verifier.mcp_read_evidence
               )
           ]
           if missing_targets:
