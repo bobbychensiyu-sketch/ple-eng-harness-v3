@@ -8,9 +8,9 @@ install: >-
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  COMPACT_AT_TOKENS: "450000"
+  COMPACT_AT_TOKENS: "320000"
   MAX_OUTPUT_TOKENS: "48000"
-  MAX_TASK_TOKENS: "22000000"
+  MAX_TASK_TOKENS: "15000000"
   VERIFIER_TOKEN_RESERVE_PCT: "0.20"
   REASONING_EFFORT: "high"
   VERIFY_MIN_TOTAL_SEC: "1200"
