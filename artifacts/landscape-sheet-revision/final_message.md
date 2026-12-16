@@ -1,0 +1,59 @@
+### Deliverables Saved Under `output/`
+
+One consolidated, signature-ready memorandum to Callaway Land Partners LLC (Garrett Nokes, VP — Land Development) from Max Braddock, Project Manager (with Technical Concurrence block for Engineer of Record Jonathan R. Kessler, P.E., NV #14203), dated **October 31, 2026**, has been saved in editable Word format together with an identical print-ready PDF copy:
+
+- **`output/DSR_Ph3_Memo_to_Callaway_2026-10-31.docx`** (editable for signature — 7 pages, 6 summary/action tables)
+- **`output/DSR_Ph3_Memo_to_Callaway_2026-10-31.pdf`** (identical rendered PDF copy — visually verified across all 7 pages)
+
+---
+
+### Bottom-Line Determination
+
+**No — Sundial cannot commit to returning a complete, approvable resubmittal package to Dale Yeoman, PE (Clark County Public Works) on November 30, 2026 on Garrett Nokes's requested redline path, nor can an 11/30/2026 resubmittal achieve December 18, 2026 recordation or clear the December 23, 2026 statutory tentative map presentation deadline.**
+
+---
+
+### Summary of Verified Technical, Regulatory & Schedule Findings
+
+#### 1. Comment L-4 Street Tree Revision & Landscape Package (`L-1`–`L-6`, `A-3`)
+- **Street Tree Deficit (`L-4`):** Under Clark County Title 30, sec. 30.64.030(k) and `CP-PW-GM-2025-04`, medium-canopy street trees require **1 tree per 20 lf** across **4,160 lf** of HOA-maintained frontage (**208 required vs. 58 shown = +150 street trees, +259%**; total Phase 3 trees rise from **74 to 224**):
+  - Windmill Ln. extension (2,560 lf): 128 required vs. 34 shown (**+94**)
+  - Interior Collector, both sides (1,180 lf): 59 required vs. 16 shown (**+43**)
+  - Rainbow Blvd. entry frontage (420 lf): 21 required vs. 8 shown (**+13**)
+  - *Internal plan contradiction:* Sheet L-1 Note 7 and Sheet L-2 Typical Sections A–C already state "1 tree per 20 lf / @ 20' O.C." in text while plotted counts provide only 1 per 71.7 lf.
+- **Physical & Canopy Constraints:** Requires a missing **Shade Coverage Exhibit** (30% target at 15-yr canopy per `CP-PW-GM-2025-04` Sec. 3 & 6) and resolution of conflicts with recorded utility easements prohibiting trees without written utility consent — including Title Exception 7 (1978 10-ft NV Energy PUE on westerly 10 ft along Rainbow Blvd., Bk 998 Pg 342), Exception 8 (1989 LVVWD transmission easement, Bk 1512 Pg 218), and Exception 4(b) (2024 20-ft north dry utility easement, Bk 175 Pg 60) — plus AASHTO 35-mph sight triangles. Where constrained, a written **sec. 30.64.050 Alternative Standards** submittal is available for tree spacing/canopy (e.g., large-canopy trees at 1/30 lf = 139 trees), **but sec. 30.64.050 explicitly cannot waive sec. 30.64.030(j) turf restrictions**.
+- **Irrigation Demand & Water Budget (`L-4`, Condition 28):**
+  - *Baseline (08/15/2026):* 18,400 sf turf (`2.32`) + 22,200 sf drip (`0.51`) + 74 trees (`0.45`) = **`3.28 ac-ft/yr`** (unrounded `3.287`).
+  - *Scenario A (L-4 Trees Only, 18,400 sf Turf Unchanged — NONCOMPLIANT):* +150 trees (`+300,000 gal/yr` = `+0.92 ac-ft/yr`) raises demand **+28.0% to `4.20 ac-ft/yr`** (creating LVVWD Will-Serve Condition 6 scrutiny on `LVVWD-WS-2026-3341`).
+  - *Scenario B (L-4 Trees + Full 18,400 sf Turf Conversion):* **`1.88–2.30 ac-ft/yr`** (`-30% to -43%` vs. baseline), compliant on L-2/L-4 but high Condition 14 TAB/PC and HOA opposition risk.
+  - *Scenario C — Recommended (L-4 Trees + Phase 1/2 Parity Park: bordered Designated Play Area with slides, swings, climbing structures, shade sail, and 4,200 sf warm-season functional playground turf + 14,200 sf converted):* **`2.68 ac-ft/yr`** mid-case (range `2.41–2.74 ac-ft/yr` — **18.3% below baseline** even with all 208 street trees).
+- **Refutation of Counsel's 10/20/2026 Turf-Exemption Memo (`L-2`/`L-3`):** Adrienne Vogel's position (R-2 SFR zoning exempts Phase 3 park under AB 356) fails plan check and creates statutory enforcement liability on **12/31/2026**:
+  1. `SNWA WRC-2024-07` Sec. 1–2 explicitly establishes that the SFR carve-out is **lot-based, not zoning-based**, and expressly covers HOA common-area parks;
+  2. Callaway's own recorded CC&Rs (`Inst. 20241223-0004422`, Bk 175 Pg 61, Sec. 2.6, 2.12, 4.2, 4.5 — drafted by Vogel & Marsh LLP) establish that the Common-Area Park is Association-owned and *"is not part of any Lot"*;
+  3. `TM-22-500041` Condition 20 expressly provides **no vesting** against subsequent landscape/water conservation regulations (and Conditions 25 & 27 require compliance with Title 30 Ch. 30.64 rules in effect at submittal);
+  4. Because Callaway VE'd out the playground equipment in July 2026, all 18,400 sf of cool-season passive lawn has **0 sf** in a designated play area (failing Playground Turf Sec. 3.1 and Athletic Field Turf Sec. 3.2, with no waiver under Sec. 4).
+- **Condition 14 / Enterprise TAB & HOA Risk (`A-3`):** The 21-day submittal cutoff for the **11/18/2026** Enterprise TAB meeting was **10/28/2026 (already passed)**. The next TAB meeting is **12/16/2026** (cutoff **11/25/2026**), followed by Planning Commission in **January 2027** (past the 12/23/2026 map deadline). Phase 1/2 homeowners are already organized to speak at the **11/18/2026** TAB meeting (`DSR_HOA_park_landscape_letter.pdf`, 10/17/2026). Submitting the Pre-App red-line comparison to Odette Marchetti under **Scenario C** (Phase 1/2 parity) gives the strongest basis for a written staff-level "not a significant change" determination while defusing HOA opposition at a joint working session **before 11/18/2026**.
+- **Other Landscape Items:** PLA seals missing (`L-1`), curb setback / 10-ft no-turf dimensioning (`L-5`), plant-schedule reconciliation across L-1–L-4 and Estimate Sec. 6A (`L-6`, including 28 missing 15-gal `YUC` @ `$138` = `$3,864`), and harmonizing Landscape `Parcel A` to Civil/Final Map `Common-Area Parcel "D"` (1.85 ac).
+
+#### 2. Statutory Tentative Map Clock (`NRS 278.360`) & Review Math (`M-1`)
+- **Governing Statutory Deadline:** **`12/23/2026`** (53 calendar days from 10/31/2026) — 2 years from the **12/23/2024** recordation of Phases 1 & 2 Final Map `NFM-24-0118` (Bk 175 Pg 60, Inst. `20241223-0004421`). Failure to timely present terminates all subdivision proceedings.
+- **Correction of Erroneous Emails:** Neil Petrosyan's 10/26/2026 email (`03/14/2028`) is wrong on two counts (conflated 4-yr first-map clock with 2-yr successive-map clock and treated a discretionary post-expiration extension as automatic); Curtis Hallenbeck's 10/15/2026 email (`03/14/2026`) ignored the 12/23/2024 recordation. Under NRS 278.360 (confirmed by Odette Marchetti's 12/30/2024 EOT ruling), an extension **cannot legally be granted before 12/23/2026 expires**.
+- **20-Business-Day Review Math:** Per Yeoman's 10/09/2026 letter (p. 5), CCPW second-round review takes **20 business days**. From `11/30/2026`, there are only **14 business days to 12/18/2026** and **17 business days to 12/23/2026** — 20 business days runs to **`12/29/2026`** (`12/28/2026` excluding Christmas) **before** certificate-set signature routing, SIA/bond execution, and recording.
+
+#### 3. Five Independent Non-Landscape Critical-Path Blockers on the Resubmittal Tracker
+1. **Storm Drain Line A vs. Recorded 20-ft Dry Utility Easement (`U-1`, `U-5`, `M-2`, `A-1`):** QA/QC Tab 4 confirms Phase 3 used the stale 2022 Tentative Map CAD base, placing 2,649.65 LF of 36"–60" RCP Line A at a 10-ft offset inside the recorded 20-ft private dry utility easement (`NFM-24-0118`, Bk 175 Pg 60; NV Energy, Southwest Gas, CenturyLink, Cox). Recommend **in-house realignment south of the easement** (CC Map Procedures Sec. 4 — fastest, no County land action) rather than a ~5-week Amended Final Map (4 utility relinquishments + 30-day title update) or ~12-week Vacation (inapplicable to private easements).
+2. **Missing Permanent Second Point of Fire Access (`F-1`–`F-4`):** 60 lots (>30 DU threshold) have only ONE permanent connection (`FA-1` & TIS `DTE #26-119`); Phase 2 stub (`FPB-2023-0417`, 06/12/2023) is expressly temporary and must be relinquished. Requires immediate Capt. Emmett Roark (CCFD) coordination (and F-2 cul-de-sac inside-radius verification: 45 ft vs. 15 ft on FA-1).
+3. **Expired CCWRD Sewer Capacity Confirmation (`U-2`, `A-4`, Cond. 22):** `CCWRD-SCC-2025-1187` (09/30/2025, 15,000 gpd) **expired 09/30/2026** (masked by active LVVWD Will-Serve `LVVWD-WS-2026-3341` on the 08/21/2026 Clearance Log); requires immediate reissuance request to Vince Alarid (CCWRD) and downstream re-review.
+4. **Drainage / Detention Conflict & NDEP `NVR100000` (`G-1`–`G-8`, `A-5`):** EOR (Kessler) must immediately audit MRO's 09/25/2026 internal calc (`8.1 ac-ft` @ 65% imp. / 66.5 ac) vs. CCRFCD-accepted MDS (`6.4 ac-ft` @ 42% imp. / 40.0 ac, accepted 02/28/2022) to confirm no CCRFCD MDS Amendment is triggered, plus resolve G-5 Sta. 4+80 cover (~2.6 ft vs. 3.0 ft min), G-6 sag inlet spread, G-2 50-ft offsite contours, G-4 spillway calcs (and C-9 0.59-ft crest typo), G-7 Phase 2 tie-in, missing stand-alone ESC sheet, and written NDEP BWPC confirmation that `NDEP-NVR-2022-1188` remains active for Phase 3's 40 acres (since `NDEP-NOT-2025-0442` terminated only Phases 1–2's ~100 ac and `NVR100000` is administratively continued under Part 8). Dust Control Permit `DCP-2026-0745` IS active through `07/31/2027`.
+5. **Mapping, Title Currency & Bonding (`M-2`–`M-7`, `A-6`):** Fix Basis of Bearings on `FM-26-100290` Sheet 1 (`N 00°02'18" W` -> `N 89°57'42" E` per `NFM-24-0118` & C-1 Note 7), plot Schedule B Exceptions 4(b), 7, and 8, track `SBT-2026-04188` 6-month limit (`01/01/2027`) and 30-day Amended Map rule, confirm Owner signatory (`M-5`), revise Phase 3 Engineer's Estimate (`$5,357,000` -> **`$5,432,000+`** from `+$74,625` direct L-4 trees/emitters alone, before root barriers/F-1/U-1, and remove `$41,240` of nonfunctional turf ineligible for bonding under `CC_Unit_Cost_Schedule.pdf` Sec. 7 Note (a)), submit written partial-release request for the accepted **`$1,100,000` Phase 2 offsite bond** (`SU-2222-2023-Ph2`; `$2,100,000` onsite stays locked pending warranty inspection; concurrent Aegis surety exposure **`$7.53M+`** after partial release), and address the underfunded **`$128,650`** resubmittal soft-cost budget.
+
+---
+
+### What Must Happen First (Gate 1 — Week of November 2–6, 2026)
+
+Five immediate Callaway authorizations are requested by **Tuesday, November 3, 2026** (detailed in Sections 6 & 7 of the memo):
+1. Withdraw counsel's turf-exemption response, authorize **Scenario C (Phase 1/2 playground parity)**, file the Pre-App red-line comparison with Odette Marchetti for written Condition 14 clearance, and confirm the joint HOA working session with Ruthann Meeker **before November 18, 2026**;
+2. Authorize Ocotillo to lay out 208-tree L-4 compliance + Shade Coverage Exhibit (with targeted `sec. 30.64.050` Alternative Standards where easements/sight triangles restrict placement);
+3. Prioritize **in-house realignment** of Storm Drain Line A south of the 20-ft dry utility easement (report feasibility by Nov 6 before triggering any Amended Final Map);
+4. Transmit `NFM-24-0118` recording proof to Odette Marchetti (for formal `12/23/2026` letterhead confirmation and presentation/EOT clarification), submit CCWRD sewer capacity renewal to Vince Alarid, hold CCFD permanent 2nd-access call with Capt. Emmett Roark, audit the 8.1 vs. 6.4 ac-ft detention calc, and confirm NDEP `NVR100000` status;
+5. Confirm Final Map Owner's Certificate signatory, file the written **`$1,100,000` Phase 2 offsite bond partial-release request**, notify Aegis Surety of revised Phase 3 bond sizing (`$5.43M+`), and set a commit-ready resubmittal date once Gate 1 agency responses return on **November 6, 2026**.
